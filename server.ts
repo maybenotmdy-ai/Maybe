@@ -9,7 +9,6 @@ import { promisify } from 'util';
 import {
   analyzeMovieVideo,
   formatGeminiError,
-  generateMyanmarRecapScript,
   getGeminiConfigured,
   synthesizeVoiceover,
 } from './server/geminiService.ts';
@@ -20,7 +19,15 @@ import {
   transcribeWithAssemblyAi,
 } from './server/providersService.ts';
 import { getRenderJob, startRenderJob } from './server/renderService.ts';
-import { validateExternalEndpointUrl } from './server/urlSecurity.ts';
+import { inspectNaraGradioSchema, isHfTokenConfigured, NaraApiError } from './server/naraService.ts';
+import {
+  ALLOWED_VIDEO_EXTENSIONS,
+  cancelPipelineJob,
+  generateGroqMyanmarRecapScript,
+  getPipelineJob,
+  probeAndValidateVideo,
+  startProcessingPipelineJob,
+} from './server/processingPipeline.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -82,17 +89,39 @@ async function checkCapabilities() {
   } catch {
     notoMyanmarAvailable = false;
   }
-  const rawNaraUrl = (process.env.NARA_MINI_URL || process.env.NARA_MINI_V1_URL || '').trim();
-  const naraUrlValid = rawNaraUrl
-    ? validateExternalEndpointUrl(rawNaraUrl, { requireHttps: true }).valid
-    : false;
+  let naraSchema: {
+    spaceUrl: string;
+    endpointPath: string;
+    voices: string[];
+    defaultVoice: string;
+    hfTokenConfigured: boolean;
+  } | undefined;
+  try {
+    const discovered = await inspectNaraGradioSchema();
+    naraSchema = {
+      spaceUrl: discovered.spaceUrl,
+      endpointPath: discovered.endpointPath,
+      voices: discovered.voices,
+      defaultVoice: discovered.defaultVoice,
+      hfTokenConfigured: discovered.hfTokenConfigured,
+    };
+  } catch {
+    naraSchema = {
+      spaceUrl: 'https://hugging-apps-nara-mini-v1-tts.hf.space',
+      endpointPath: '/generate',
+      voices: [],
+      defaultVoice: '',
+      hfTokenConfigured: isHfTokenConfigured(),
+    };
+  }
 
   return {
     geminiConfigured: getGeminiConfigured(),
     ffmpegAvailable,
     notoMyanmarAvailable,
     naraBundled: false,
-    naraConfigured: naraUrlValid,
+    naraConfigured: Boolean(naraSchema && naraSchema.voices.length > 0),
+    naraSchema,
     freeTierModels: {
       analysis: 'gemini-4-hydrogen',
       script: 'gemini-4-hydrogen',
@@ -112,46 +141,52 @@ async function startServer() {
     res.json(caps);
   });
 
-  // Upload source video file for server-side analysis & FFmpeg rendering
+  // Upload source video file for server-side validation, audio extraction & rendering
   app.post('/api/videos/upload', uploadVideo.single('video'), async (req, res) => {
     try {
       if (!req.file) {
         return res.status(400).json({ error: 'No video file uploaded.' });
       }
-      const serverVideoId = req.file.filename;
-      // Probe actual duration & resolution using ffprobe as authoritative backup
-      let probedDuration = 0;
-      let probedWidth = 0;
-      let probedHeight = 0;
-      try {
-        const { stdout } = await execFileAsync('ffprobe', [
-          '-v',
-          'error',
-          '-select_streams',
-          'v:0',
-          '-show_entries',
-          'stream=width,height:format=duration',
-          '-of',
-          'json',
-          req.file.path,
-        ]);
-        const info = JSON.parse(stdout);
-        probedDuration = parseFloat(info?.format?.duration || '0') || 0;
-        probedWidth = Number(info?.streams?.[0]?.width || 0);
-        probedHeight = Number(info?.streams?.[0]?.height || 0);
-      } catch {
-        // Client metadata remains usable if ffprobe fails
+      const ext = path.extname(req.file.originalname || req.file.filename).toLowerCase();
+      if (ext && !ALLOWED_VIDEO_EXTENSIONS.has(ext)) {
+        if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+        return res.status(400).json({
+          error: `Unsupported video format (${ext}). Allowed formats: MP4, MOV, MKV, WebM.`,
+          code: 'INVALID_VIDEO_FORMAT',
+        });
       }
 
+      let probeInfo;
+      try {
+        probeInfo = await probeAndValidateVideo(req.file.path, req.file.originalname || req.file.filename);
+      } catch (validationErr) {
+        if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+        return res.status(400).json({
+          error: validationErr instanceof Error ? validationErr.message : 'Invalid video file.',
+          code: 'INVALID_VIDEO_FILE',
+        });
+      }
+
+      const serverVideoId = req.file.filename;
       res.json({
         serverVideoId,
-        fileSize: req.file.size,
+        fileSize: probeInfo.fileSize,
         mimeType: req.file.mimetype,
-        probedDuration,
-        probedWidth,
-        probedHeight,
+        probedDuration: probeInfo.durationSec,
+        probedWidth: probeInfo.width,
+        probedHeight: probeInfo.height,
+        videoCodec: probeInfo.videoCodec,
+        audioCodec: probeInfo.audioCodec,
+        hasAudio: probeInfo.hasAudio,
       });
     } catch (err) {
+      if (req.file?.path && fs.existsSync(req.file.path)) {
+        try {
+          fs.unlinkSync(req.file.path);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
       res.status(500).json({ error: err instanceof Error ? err.message : 'Video upload failed.' });
     }
   });
@@ -223,7 +258,54 @@ async function startServer() {
     }
   });
 
-  // Natural Myanmar Recap Script generation endpoint
+  // Step 3 AI Processing Pipeline Jobs (Video -> Audio -> AssemblyAI -> Story -> Groq Script)
+  app.post('/api/pipeline/start', (req, res) => {
+    try {
+      const { serverVideoId, originalName, scriptStyle } = req.body as {
+        serverVideoId?: string;
+        originalName?: string;
+        scriptStyle?: 'natural' | 'suspense' | 'dramatic' | 'light';
+      };
+      if (!serverVideoId) {
+        return res.status(400).json({ error: 'Missing serverVideoId. Please import and upload a video first.' });
+      }
+      const videoPath = resolveVideoPath(serverVideoId);
+      if (!videoPath) {
+        return res.status(404).json({ error: 'Video file not found on server. Please re-import the video.' });
+      }
+
+      const job = startProcessingPipelineJob({
+        serverVideoId,
+        videoPath,
+        originalName: originalName || serverVideoId,
+        scriptStyle: scriptStyle || 'natural',
+        workDir: WORK_DIR,
+      });
+      res.json(job);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to start Step 3 AI processing pipeline.',
+      });
+    }
+  });
+
+  app.get('/api/pipeline/status/:jobId', (req, res) => {
+    const job = getPipelineJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Processing job not found.' });
+    }
+    res.json(job);
+  });
+
+  app.post('/api/pipeline/cancel/:jobId', (req, res) => {
+    const job = cancelPipelineJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Processing job not found.' });
+    }
+    res.json(job);
+  });
+
+  // Natural Myanmar Recap Script generation endpoint (Groq AI)
   app.post('/api/script/generate', async (req, res) => {
     try {
       const { storySummaryMm, characters, scenes, scriptStyle } = req.body;
@@ -231,7 +313,7 @@ async function startServer() {
         return res.status(400).json({ error: 'Please select at least one analyzed scene.' });
       }
 
-      const result = await generateMyanmarRecapScript({
+      const result = await generateGroqMyanmarRecapScript({
         storySummaryMm: storySummaryMm || '',
         characters: Array.isArray(characters) ? characters : [],
         scenes,
@@ -240,8 +322,13 @@ async function startServer() {
 
       res.json(result);
     } catch (err) {
-      const formatted = formatGeminiError(err);
-      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
+      const customErr = err as Error & { statusCode?: number; code?: string };
+      if (customErr.statusCode) {
+        return res.status(customErr.statusCode).json({ error: customErr.message, code: customErr.code });
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Groq recap script generation failed.',
+      });
     }
   });
 
@@ -266,9 +353,12 @@ async function startServer() {
 
       res.json(result);
     } catch (err) {
+      if (err instanceof NaraApiError) {
+        return res.status(err.statusCode).json({ error: err.message, code: err.code });
+      }
       const customErr = err as Error & { statusCode?: number; code?: string };
-      if (customErr.statusCode === 501) {
-        return res.status(501).json({ error: customErr.message, code: customErr.code });
+      if (customErr.statusCode) {
+        return res.status(customErr.statusCode).json({ error: customErr.message, code: customErr.code });
       }
       const formatted = formatGeminiError(err);
       res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
@@ -334,14 +424,31 @@ async function startServer() {
     }
   });
 
+  // Inspect live Nara Mini V1 Hugging Face Gradio API schema
+  app.get('/api/nara/schema', async (req, res) => {
+    try {
+      const override = typeof req.query.url === 'string' ? req.query.url : undefined;
+      const schema = await inspectNaraGradioSchema(override, { forceRefresh: req.query.refresh === '1' });
+      res.json({ ok: true, schema });
+    } catch (err) {
+      if (err instanceof NaraApiError) {
+        return res.status(err.statusCode).json({ ok: false, error: err.message, code: err.code });
+      }
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to inspect Nara Mini V1 schema.',
+      });
+    }
+  });
+
   // Test optional external Nara Mini V1 endpoint (with SSRF guard)
   app.post('/api/nara/test', async (req, res) => {
     const url = String(req.body?.url || '').trim();
-    const result = await runProviderTest('nara', url);
+    const result = await runProviderTest('nara', url || undefined);
     if (!result.ok) {
       return res.json({ ok: false, error: result.message, code: result.code });
     }
-    return res.json({ ok: true, message: result.message });
+    return res.json({ ok: true, message: result.message, details: result.details });
   });
 
   // Start FFmpeg MP4 Render Job

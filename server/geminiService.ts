@@ -3,7 +3,7 @@ import { execFile } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
-import { validateExternalEndpointUrl } from './urlSecurity.ts';
+import { synthesizeWithNaraGradio } from './naraService.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -86,6 +86,43 @@ async function prepareAnalysisProxy(videoPath: string, workDir: string): Promise
   return { proxyPath, cleanup: true };
 }
 
+type InteractionCreateParams = Parameters<typeof ai.interactions.create>[0];
+
+async function createInteractionWithFreeTierFallback(params: {
+  input: InteractionCreateParams['input'];
+  response_format?: InteractionCreateParams['response_format'];
+  system_instruction?: string;
+}) {
+  try {
+    return await ai.interactions.create({
+      model: 'gemini-4-hydrogen',
+      input: params.input,
+      ...(params.system_instruction ? { system_instruction: params.system_instruction } : {}),
+      ...(params.response_format ? { response_format: params.response_format } : {}),
+      store: false,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isQuotaOrRateLimit =
+      msg.includes('429') ||
+      msg.includes('RESOURCE_EXHAUSTED') ||
+      msg.toLowerCase().includes('rate limit') ||
+      msg.toLowerCase().includes('quota');
+    if (!isQuotaOrRateLimit) {
+      throw err;
+    }
+
+    console.warn('gemini-4-hydrogen rate/quota limit reached; falling back to gemini-3.5-flash-lite.');
+    return await ai.interactions.create({
+      model: 'gemini-3.5-flash-lite',
+      input: params.input,
+      ...(params.system_instruction ? { system_instruction: params.system_instruction } : {}),
+      ...(params.response_format ? { response_format: params.response_format } : {}),
+      store: false,
+    });
+  }
+}
+
 export async function analyzeMovieVideo(params: {
   videoPath: string;
   mimeType: string;
@@ -122,8 +159,7 @@ For each scene:
 
 Strictly output valid JSON matching the schema. Use clean Myanmar Unicode only (never Zawgyi).`;
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-4-hydrogen',
+    const interaction = await createInteractionWithFreeTierFallback({
       input: [
         {
           type: 'video',
@@ -135,7 +171,6 @@ Strictly output valid JSON matching the schema. Use clean Myanmar Unicode only (
           text: prompt,
         },
       ],
-      store: false,
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -287,11 +322,9 @@ ${JSON.stringify(sceneLines, null, 2)}
 
 Write a cohesive, captivating, natural spoken Myanmar narration segment for EACH sceneId above so that when read sequentially, it tells the complete movie recap smoothly without robotic gaps or repeated introductions.`;
 
-  const interaction = await ai.interactions.create({
-    model: 'gemini-4-hydrogen',
+  const interaction = await createInteractionWithFreeTierFallback({
     system_instruction: systemInstruction,
     input: prompt,
-    store: false,
     response_format: {
       type: 'text',
       mime_type: 'application/json',
@@ -369,109 +402,64 @@ export async function synthesizeVoiceover(params: {
   const rawWavPath = path.join(params.audioDir, `${audioId}_raw.wav`);
   const finalWavPath = path.join(params.audioDir, `${audioId}.wav`);
 
+  const clampedSpeed = Math.max(0.65, Math.min(1.5, params.speed || 1.0));
+  let wavBuffer: Buffer;
+
   if (params.engine === 'nara-mini-v1') {
-    const endpoint = (
-      params.naraEndpointUrl ||
-      process.env.NARA_MINI_URL ||
-      process.env.NARA_MINI_V1_URL ||
-      ''
-    ).trim();
-    if (!endpoint) {
-      const error = new Error(
-        'Nara Mini V1 is NOT CONNECTED. No public HTTPS backend endpoint (NARA_MINI_URL) is configured. Deploy your Nara Mini V1 TTS service over HTTPS and set NARA_MINI_URL in server secrets or App Settings.'
-      );
-      (error as Error & { statusCode?: number; code?: string }).statusCode = 501;
-      (error as Error & { statusCode?: number; code?: string }).code = 'NARA_NOT_CONNECTED';
-      throw error;
-    }
-
-    const urlCheck = validateExternalEndpointUrl(endpoint, { requireHttps: true });
-    if (!urlCheck.valid || !urlCheck.parsed) {
-      const error = new Error(
-        urlCheck.error || 'Invalid Nara Mini V1 URL. Must be a public https:// endpoint.'
-      );
-      (error as Error & { statusCode?: number; code?: string }).statusCode = 400;
-      (error as Error & { statusCode?: number; code?: string }).code = 'INVALID_NARA_URL';
-      throw error;
-    }
-
-    const res = await fetch(urlCheck.parsed.toString(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text: params.text,
-        voice: params.voiceName,
-        speed: params.speed,
-        style: params.style,
-        language: 'my-MM',
-      }),
-      signal: AbortSignal.timeout(15000),
+    const result = await synthesizeWithNaraGradio({
+      text: params.text,
+      voiceName: params.voiceName,
+      normalizeNumbers: true,
+      endpointOverride: params.naraEndpointUrl,
     });
-
-    if (!res.ok) {
-      throw new Error(`Nara Mini V1 HTTPS endpoint returned HTTP ${res.status}: ${await res.text()}`);
+    wavBuffer = result.audioBuffer;
+  } else {
+    if (!getGeminiConfigured()) {
+      throw new Error('PERMISSION_DENIED: GEMINI_API_KEY is not configured in environment.');
     }
 
-    const arrayBuf = await res.arrayBuffer();
-    if (arrayBuf.byteLength < 44) {
-      throw new Error('Nara Mini V1 HTTPS endpoint returned empty or invalid audio data.');
-    }
-    fs.writeFileSync(finalWavPath, Buffer.from(arrayBuf));
-    const measuredDurationSec = await measureWavDurationSec(finalWavPath);
-    return {
-      audioId,
-      audioPath: finalWavPath,
-      audioUrl: `/api/audio/${audioId}.wav`,
-      measuredDurationSec,
+    const stylePrompts: Record<string, string> = {
+      natural: 'Natural, warm, conversational Burmese movie recap storyteller speaking clearly at a steady pace.',
+      suspense: 'Tense, gripping, mysterious Burmese movie narrator with dramatic pauses.',
+      calm: 'Calm, thoughtful, articulate Burmese documentary narrator.',
+      energetic: 'Upbeat, engaging, expressive Burmese movie recap creator.',
     };
-  }
 
-  if (!getGeminiConfigured()) {
-    throw new Error('PERMISSION_DENIED: GEMINI_API_KEY is not configured in environment.');
-  }
-
-  const stylePrompts: Record<string, string> = {
-    natural: 'Natural, warm, conversational Burmese movie recap storyteller speaking clearly at a steady pace.',
-    suspense: 'Tense, gripping, mysterious Burmese movie narrator with dramatic pauses.',
-    calm: 'Calm, thoughtful, articulate Burmese documentary narrator.',
-    energetic: 'Upbeat, engaging, expressive Burmese movie recap creator.',
-  };
-
-  const interaction = await audioAi.interactions.create({
-    model: params.model || 'gemini-3.8-flash-tts',
-    input: [
-      {
-        type: 'text',
-        text: params.text,
-        annotations: [
+    const interaction = await audioAi.interactions.create({
+      model: params.model || 'gemini-3.8-flash-tts',
+      input: [
+        {
+          type: 'text',
+          text: params.text,
+          annotations: [
+            {
+              type: 'speech_metadata',
+              style: stylePrompts[params.style] || stylePrompts.natural,
+            },
+          ],
+        },
+      ],
+      response_format: { type: 'audio' },
+      generation_config: {
+        speech_config: [
           {
-            type: 'speech_metadata',
-            style: stylePrompts[params.style] || stylePrompts.natural,
+            language: 'my-MM',
+            voice: params.voiceName || 'Kore',
           },
         ],
       },
-    ],
-    response_format: { type: 'audio' },
-    generation_config: {
-      speech_config: [
-        {
-          language: 'my-MM',
-          voice: params.voiceName || 'Kore',
-        },
-      ],
-    },
-    store: false,
-  });
+      store: false,
+    });
 
-  const audio = interaction.output_audio;
-  if (!audio?.data) {
-    throw new Error('TTS engine did not return audio data.');
+    const audio = interaction.output_audio;
+    if (!audio?.data) {
+      throw new Error('TTS engine did not return audio data.');
+    }
+
+    wavBuffer = Buffer.from(audio.data, 'base64');
   }
 
-  const wavBuffer = Buffer.from(audio.data, 'base64');
-
   // Apply pitch-preserving FFmpeg atempo if speed !== 1.0
-  const clampedSpeed = Math.max(0.65, Math.min(1.5, params.speed || 1.0));
   if (Math.abs(clampedSpeed - 1.0) > 0.02) {
     fs.writeFileSync(rawWavPath, wavBuffer);
     await execFileAsync('ffmpeg', [

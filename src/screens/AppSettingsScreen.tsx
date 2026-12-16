@@ -42,7 +42,7 @@ const ENV_HINT: Record<ProviderId, string> = {
   gemini: 'GEMINI_API_KEY (AI Studio Secrets)',
   groq: 'GROQ_API_KEY (Server Secret)',
   assemblyai: 'ASSEMBLYAI_API_KEY (Server Secret)',
-  nara: 'NARA_MINI_URL (Public HTTPS endpoint in Secrets)',
+  nara: 'HF_TOKEN (Server Secret) + https://hugging-apps-nara-mini-v1-tts.hf.space',
   cloudflare: 'CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID (Optional)',
 };
 
@@ -53,9 +53,6 @@ export const AppSettingsScreen: React.FC<AppSettingsScreenProps> = ({
   onSaveSettings,
   onResetUsage,
 }) => {
-  const [naraUrl, setNaraUrl] = useState(settings.naraEndpointUrl || '');
-  const [naraStatus, setNaraStatus] = useState<{ ok: boolean; msg: string } | null>(null);
-  const [testingNara, setTestingNara] = useState(false);
   const [providers, setProviders] = useState<ProviderTestResult[]>([]);
   const [testingAll, setTestingAll] = useState(false);
   const [storageInfo, setStorageInfo] = useState<{ usedMB: number; quotaMB: number } | null>(null);
@@ -63,16 +60,13 @@ export const AppSettingsScreen: React.FC<AppSettingsScreenProps> = ({
 
   useEffect(() => {
     void getStorageEstimateInfo().then(setStorageInfo);
-    const qs = settings.naraEndpointUrl
-      ? `?naraUrl=${encodeURIComponent(settings.naraEndpointUrl)}`
-      : '';
-    fetch(`/api/providers/status${qs}`)
+    fetch('/api/providers/status')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (data?.providers) setProviders(data.providers);
       })
       .catch(() => undefined);
-  }, [settings.naraEndpointUrl]);
+  }, []);
 
   async function testSingleProvider(providerId: ProviderId) {
     setProviders((prev) =>
@@ -87,7 +81,7 @@ export const AppSettingsScreen: React.FC<AppSettingsScreenProps> = ({
       const res = await fetch(`/api/providers/test/${providerId}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ naraUrl: naraUrl.trim() || undefined }),
+        body: JSON.stringify({}),
       });
       const result = (await res.json()) as ProviderTestResult;
       setProviders((prev) =>
@@ -115,33 +109,6 @@ export const AppSettingsScreen: React.FC<AppSettingsScreenProps> = ({
       await testSingleProvider(p.provider);
     }
     setTestingAll(false);
-  }
-
-  async function testNaraConnection() {
-    setTestingNara(true);
-    setNaraStatus(null);
-    try {
-      const res = await fetch('/api/nara/test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: naraUrl }),
-      });
-      const data = await res.json();
-      if (data.ok) {
-        onSaveSettings({ ...settings, naraEndpointUrl: naraUrl.trim() });
-        setNaraStatus({ ok: true, msg: data.message || 'Endpoint verified and saved.' });
-      } else {
-        setNaraStatus({ ok: false, msg: data.error || 'Endpoint unreachable.' });
-      }
-      await testSingleProvider('nara');
-    } catch (err) {
-      setNaraStatus({
-        ok: false,
-        msg: err instanceof Error ? err.message : 'Connection test failed.',
-      });
-    } finally {
-      setTestingNara(false);
-    }
   }
 
   async function handleClearMediaCache() {
@@ -279,51 +246,33 @@ export const AppSettingsScreen: React.FC<AppSettingsScreenProps> = ({
         </div>
       </section>
 
-      {/* Nara Mini V1 Secure HTTPS Endpoint Configuration */}
+      {/* Nara Mini V1 Hugging Face Space Configuration */}
       <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-base font-semibold text-slate-900">Nara Mini V1 Secure HTTPS Setup</h2>
-            <span className="text-xs font-semibold text-amber-700">
-              {naraUrl.trim().startsWith('https://') || capabilities?.naraConfigured
-                ? 'HTTPS URL Configured'
-                : 'NOT CONNECTED'}
+            <h2 className="text-base font-semibold text-slate-900">Nara Mini V1 Hugging Face Space</h2>
+            <span
+              className={`text-xs font-semibold ${
+                capabilities?.naraConfigured ? 'text-emerald-700' : 'text-amber-700'
+              }`}
+            >
+              {capabilities?.naraConfigured ? 'HF Space Schema Active' : 'Checking Space'}
             </span>
           </div>
           <p className="text-xs text-slate-600 myanmar-text leading-relaxed">
-            Nara Mini V1 (YeeNyunn/nara-mini-v1) သည် Public SaaS API မရှိသေးပါ။ Google AI Studio Security အရ localhost, 127.0.0.1 နှင့် Private IP များကို ပိတ်ထားသဖြင့် Public HTTPS Server (<code className="font-mono">https://...</code>) တွင် Deploy လုပ်ပြီး <code className="font-mono">NARA_MINI_URL</code> ဖြင့်သာ ချိတ်ဆက်ရပါမည်။
+            Nara Mini V1 သည် <code className="font-mono">https://hugging-apps-nara-mini-v1-tts.hf.space</code> Gradio API (<code className="font-mono">/gradio_api/info</code> &amp; <code className="font-mono">/generate</code>) ဖြင့် ချိတ်ဆက်ထားပြီး <code className="font-mono">HF_TOKEN</code> ကို Server Secrets မှသာ လုံခြုံစွာ ဖတ်ယူပါသည်။
           </p>
           <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs text-slate-600 space-y-1">
-            <p className="font-semibold text-slate-800">How to deploy &amp; expose Nara Mini V1 securely:</p>
-            <p>1. Containerize the Nara Mini V1 FastAPI/ONNX server and deploy to Google Cloud Run, Fly.io, or a VPS behind Nginx/Caddy TLS (or expose via Cloudflare Tunnel HTTPS).</p>
-            <p>2. Set <span className="font-mono font-semibold">NARA_MINI_URL</span> in AI Studio Settings &gt; Secrets to your public <span className="font-mono">https://.../tts</span> endpoint, or paste it below to verify live WAV output.</p>
+            <p className="font-semibold text-slate-800">Active Hugging Face Space Configuration:</p>
+            <p>
+              Endpoint: <span className="font-mono">{capabilities?.naraSchema?.spaceUrl || 'https://hugging-apps-nara-mini-v1-tts.hf.space'}</span> ({capabilities?.naraSchema?.endpointPath || '/generate'})
+            </p>
+            <p>
+              Voices: <span className="font-mono">{capabilities?.naraSchema?.voices?.length ? capabilities.naraSchema.voices.join(', ') : 'shoon, thazin, ko-banyar, htet-myat'}</span> ·{' '}
+              HF_TOKEN: <span className="font-semibold">{capabilities?.naraSchema?.hfTokenConfigured ? 'Configured in Secrets' : 'Not set (Public Space access)'}</span>
+            </p>
           </div>
         </div>
-
-        <div className="flex flex-col sm:flex-row gap-3">
-          <input
-            type="url"
-            value={naraUrl}
-            onChange={(e) => setNaraUrl(e.target.value)}
-            placeholder="https://your-nara-mini-host.example.com/tts"
-            className="flex-1 px-3.5 py-2.5 min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-blue-500 focus:outline-none text-sm font-mono"
-          />
-          <button
-            type="button"
-            disabled={testingNara}
-            onClick={() => void testNaraConnection()}
-            className="inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[44px] rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-semibold cursor-pointer"
-          >
-            <RefreshCw className={`w-4 h-4 ${testingNara ? 'animate-spin' : ''}`} />
-            <span>Test &amp; Save HTTPS URL</span>
-          </button>
-        </div>
-
-        {naraStatus && (
-          <p className={`text-xs font-medium ${naraStatus.ok ? 'text-emerald-700' : 'text-amber-700'}`}>
-            {naraStatus.msg}
-          </p>
-        )}
       </section>
 
       {/* Default Studio Preferences & UI Language */}

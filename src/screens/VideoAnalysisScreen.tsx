@@ -1,14 +1,21 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   CheckSquare,
   Loader2,
+  MessageSquareText,
+  RotateCcw,
   Sparkles,
   Square,
   Users,
+  XCircle,
 } from 'lucide-react';
-import type { AnalyzedScene, MovieAnalysis, RecapProject } from '../types.ts';
-import { formatTime } from '../utils/timelineSync.ts';
+import type { AnalyzedScene, MovieAnalysis, PipelineJobStatus, RecapProject } from '../types.ts';
+import {
+  formatTime,
+  generateSubtitlesFromSegments,
+  recalculateTimeline,
+} from '../utils/timelineSync.ts';
 import { loadMediaBlob } from '../utils/storage.ts';
 
 interface VideoAnalysisScreenProps {
@@ -18,6 +25,14 @@ interface VideoAnalysisScreenProps {
   onGoToImport: () => void;
 }
 
+const PIPELINE_STEPS = [
+  'Video Format & Codec Check',
+  'FFmpeg Audio Extraction',
+  'AssemblyAI Transcription',
+  'Story & Scene Understanding',
+  'Groq Myanmar Recap Script',
+];
+
 export const VideoAnalysisScreen: React.FC<VideoAnalysisScreenProps> = ({
   project,
   onUpdateProject,
@@ -25,8 +40,27 @@ export const VideoAnalysisScreen: React.FC<VideoAnalysisScreenProps> = ({
   onGoToImport,
 }) => {
   const [analyzing, setAnalyzing] = useState(false);
+  const [jobState, setJobState] = useState<PipelineJobStatus | null>(null);
   const [statusMessage, setStatusMessage] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [showTranscript, setShowTranscript] = useState(false);
+  const pollTimerRef = useRef<number | null>(null);
+  const activeJobIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pollTimerRef.current !== null) {
+        window.clearInterval(pollTimerRef.current);
+      }
+    };
+  }, []);
+
+  function stopPolling() {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }
 
   async function ensureVideoUploaded(): Promise<string> {
     if (!project.video) {
@@ -48,56 +82,130 @@ export const VideoAnalysisScreen: React.FC<VideoAnalysisScreenProps> = ({
     const form = new FormData();
     form.append('video', blob, project.video.fileName);
     const up = await fetch('/api/videos/upload', { method: 'POST', body: form });
-    if (!up.ok) {
-      throw new Error('Failed to sync local video to server.');
-    }
     const upJson = await up.json();
+    if (!up.ok) {
+      throw new Error(upJson.error || 'Failed to sync local video to server.');
+    }
     return upJson.serverVideoId;
+  }
+
+  async function cancelProcessing() {
+    const jobId = activeJobIdRef.current;
+    stopPolling();
+    activeJobIdRef.current = null;
+    if (jobId) {
+      try {
+        await fetch(`/api/pipeline/cancel/${encodeURIComponent(jobId)}`, { method: 'POST' });
+      } catch {
+        // ignore cancel request error
+      }
+    }
+    setAnalyzing(false);
+    setJobState(null);
+    setStatusMessage('');
+    setError('Processing ကို ရပ်ဆိုင်းလိုက်ပါသည်။ Retry နှိပ်ပြီး ပြန်လည်စတင်နိုင်ပါသည်။');
   }
 
   async function runAnalysis() {
     if (!project.video) return;
+    stopPolling();
     setError(null);
     setAnalyzing(true);
-    setStatusMessage('Preparing video timeline & audio track for AI understanding...');
+    setJobState(null);
+    setStatusMessage('Preparing video workspace & starting Step 3 AI Processing Pipeline...');
 
     try {
       const serverVideoId = await ensureVideoUploaded();
-      setStatusMessage('AI is analyzing story sequence, characters, speakers, dialogue & key action scenes...');
-
-      const res = await fetch('/api/analyze', {
+      const startRes = await fetch('/api/pipeline/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           serverVideoId,
-          mimeType: project.video.mimeType,
-          durationSec: project.video.durationSec,
+          originalName: project.video.fileName,
+          scriptStyle: project.scriptStyle || 'natural',
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Video analysis failed.');
+      const started = (await startRes.json()) as PipelineJobStatus & { error?: string };
+      if (!startRes.ok) {
+        throw new Error(started.error || 'Failed to start Step 3 AI processing pipeline.');
       }
 
-      const analysis: MovieAnalysis = {
-        ...data.analysis,
-        analyzedAt: Date.now(),
-      };
+      activeJobIdRef.current = started.jobId;
+      setJobState(started);
+      setStatusMessage(started.message);
 
-      onUpdateProject(
-        {
-          ...project,
-          video: { ...project.video, serverVideoId },
-          analysis,
-          status: 'analyzed',
-          updatedAt: Date.now(),
-        },
-        'analysis'
-      );
+      await new Promise<void>((resolve, reject) => {
+        pollTimerRef.current = window.setInterval(async () => {
+          const currentId = activeJobIdRef.current;
+          if (!currentId) {
+            stopPolling();
+            resolve();
+            return;
+          }
+
+          try {
+            const stRes = await fetch(`/api/pipeline/status/${encodeURIComponent(currentId)}`);
+            const stJson = (await stRes.json()) as PipelineJobStatus & { error?: string };
+            if (!stRes.ok) {
+              stopPolling();
+              reject(new Error(stJson.error || 'Failed to check pipeline status.'));
+              return;
+            }
+
+            setJobState(stJson);
+            setStatusMessage(stJson.message);
+
+            if (stJson.status === 'completed' && stJson.result) {
+              stopPolling();
+              activeJobIdRef.current = null;
+
+              const analysis: MovieAnalysis = {
+                ...stJson.result.analysis,
+                analyzedAt: Date.now(),
+              };
+              const syncedSegments = recalculateTimeline(stJson.result.segments || []);
+              const syncedSubtitles = generateSubtitlesFromSegments(syncedSegments);
+
+              onUpdateProject(
+                {
+                  ...project,
+                  video: {
+                    ...project.video!,
+                    serverVideoId,
+                    videoCodec: stJson.result.videoInfo.videoCodec,
+                    audioCodec: stJson.result.videoInfo.audioCodec,
+                    hasAudio: stJson.result.videoInfo.hasAudio,
+                  },
+                  analysis,
+                  segments: syncedSegments,
+                  subtitles: syncedSubtitles,
+                  status: syncedSegments.length > 0 ? 'scripted' : 'analyzed',
+                  updatedAt: Date.now(),
+                },
+                'analysis'
+              );
+              resolve();
+            } else if (stJson.status === 'failed') {
+              stopPolling();
+              activeJobIdRef.current = null;
+              reject(new Error(stJson.error || stJson.message || 'AI Processing failed.'));
+            } else if (stJson.status === 'cancelled') {
+              stopPolling();
+              activeJobIdRef.current = null;
+              resolve();
+            }
+          } catch (pollErr) {
+            stopPolling();
+            activeJobIdRef.current = null;
+            reject(pollErr instanceof Error ? pollErr : new Error('Pipeline polling failed.'));
+          }
+        }, 1000);
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Analysis failed.');
     } finally {
+      stopPolling();
       setAnalyzing(false);
       setStatusMessage('');
     }
@@ -140,28 +248,38 @@ export const VideoAnalysisScreen: React.FC<VideoAnalysisScreenProps> = ({
         <div>
           <h1 className="text-xl sm:text-2xl font-bold text-slate-900">AI Movie Understanding</h1>
           <p className="text-sm text-slate-600 myanmar-text mt-1">
-            ဇာတ်လမ်းအစဉ်လိုက်၊ ဇာတ်ကောင်များ၊ Dialogue နှင့် အရေးကြီး Action Scene များကို AI ဖြင့် ခွဲခြမ်းစိတ်ဖြာပါ။
+            FFmpeg Audio Extraction → AssemblyAI Transcription → Story Understanding &amp; Groq Myanmar Script Engine
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <button
-            type="button"
-            disabled={analyzing}
-            onClick={() => void runAnalysis()}
-            className="inline-flex items-center gap-2 px-5 py-3 min-h-[44px] rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer"
-          >
-            {analyzing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-            <span>{project.analysis ? 'ပြန်လည်သုံးသပ်ရန်' : 'AI Video Analysis စတင်ရန်'}</span>
-          </button>
+          {analyzing ? (
+            <button
+              type="button"
+              onClick={() => void cancelProcessing()}
+              className="inline-flex items-center gap-2 px-5 py-3 min-h-[44px] rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-sm font-semibold transition-colors cursor-pointer"
+            >
+              <XCircle className="w-4 h-4" />
+              <span>Cancel Processing</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void runAnalysis()}
+              className="inline-flex items-center gap-2 px-5 py-3 min-h-[44px] rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors cursor-pointer"
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>{project.analysis ? 'ပြန်လည်သုံးသပ်ရန်' : 'AI Video Analysis စတင်ရန်'}</span>
+            </button>
+          )}
 
-          {project.analysis && keptCount > 0 && (
+          {project.analysis && keptCount > 0 && !analyzing && (
             <button
               type="button"
               onClick={onProceedToScript}
               className="inline-flex items-center gap-2 px-5 py-3 min-h-[44px] rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition-colors cursor-pointer"
             >
-              <span>Recap Script ဖန်တီးရန် ({keptCount})</span>
+              <span>Recap Script ကြည့်ရှုရန် ({keptCount})</span>
               <ArrowRight className="w-4 h-4" />
             </button>
           )}
@@ -169,18 +287,65 @@ export const VideoAnalysisScreen: React.FC<VideoAnalysisScreenProps> = ({
       </div>
 
       {analyzing && (
-        <div className="bg-blue-50 border border-blue-200 rounded-2xl p-5 flex items-center gap-4">
-          <Loader2 className="w-5 h-5 text-blue-600 animate-spin shrink-0" />
-          <div className="space-y-1">
-            <p className="text-sm font-semibold text-blue-900">AI Movie Analysis in Progress</p>
-            <p className="text-xs text-blue-700 myanmar-text">{statusMessage}</p>
+        <div className="bg-blue-50 border border-blue-200 rounded-2xl p-5 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <Loader2 className="w-5 h-5 text-blue-600 animate-spin shrink-0" />
+              <div>
+                <p className="text-sm font-semibold text-blue-950">
+                  Step {jobState?.stepIndex || 1} of {jobState?.totalSteps || 5} — Processing Pipeline
+                </p>
+                <p className="text-xs text-blue-800 myanmar-text">{statusMessage}</p>
+              </div>
+            </div>
+            <span className="font-mono text-sm font-bold text-blue-700 tabular-nums">
+              {jobState?.progress ?? 5}%
+            </span>
+          </div>
+
+          <div className="h-2.5 bg-blue-100 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-blue-600 transition-all duration-300"
+              style={{ width: `${jobState?.progress ?? 5}%` }}
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-5 gap-2 text-[11px]">
+            {PIPELINE_STEPS.map((label, idx) => {
+              const stepNum = idx + 1;
+              const current = jobState?.stepIndex || 1;
+              const done = current > stepNum || jobState?.status === 'completed';
+              const active = current === stepNum;
+              return (
+                <div
+                  key={label}
+                  className={`px-2.5 py-1.5 rounded-lg border font-medium truncate ${
+                    done
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : active
+                      ? 'bg-white border-blue-400 text-blue-800'
+                      : 'bg-blue-50/50 border-blue-100 text-slate-500'
+                  }`}
+                >
+                  {stepNum}. {label}
+                </div>
+              );
+            })}
           </div>
         </div>
       )}
 
       {error && (
-        <div className="bg-red-50 border border-red-200 rounded-2xl p-4 text-sm text-red-800 myanmar-text">
-          {error}
+        <div className="bg-red-50 border border-red-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm text-red-800 myanmar-text">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => void runAnalysis()}
+            className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Retry</span>
+          </button>
         </div>
       )}
 
@@ -222,12 +387,49 @@ export const VideoAnalysisScreen: React.FC<VideoAnalysisScreenProps> = ({
             </div>
           </div>
 
+          {/* AssemblyAI Timestamp & Speaker Utterances Summary */}
+          {project.analysis.transcript && project.analysis.transcript.length > 0 && (
+            <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowTranscript((v) => !v)}
+                className="w-full px-5 py-4 flex items-center justify-between text-left hover:bg-slate-50 cursor-pointer"
+              >
+                <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                  <MessageSquareText className="w-4 h-4 text-blue-600" />
+                  <span>
+                    AssemblyAI Transcript &amp; Speaker Timestamps ({project.analysis.transcript.length} utterances)
+                  </span>
+                </div>
+                <span className="text-xs font-semibold text-blue-600">
+                  {showTranscript ? 'Hide' : 'Show'}
+                </span>
+              </button>
+              {showTranscript && (
+                <div className="px-5 pb-4 max-h-64 overflow-y-auto divide-y divide-slate-100 border-t border-slate-100">
+                  {project.analysis.transcript.map((utt, idx) => (
+                    <div key={`${utt.startSec}_${idx}`} className="py-2.5 text-xs space-y-1">
+                      <div className="flex items-center gap-2 text-slate-500 font-mono tabular-nums">
+                        <span className="font-semibold text-blue-700">
+                          {formatTime(utt.startSec, true)} – {formatTime(utt.endSec, true)}
+                        </span>
+                        <span>·</span>
+                        <span className="font-sans font-semibold text-slate-700">Speaker {utt.speaker}</span>
+                      </div>
+                      <p className="text-slate-800">{utt.text}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Chronological Scene Selector */}
           <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-base font-semibold text-slate-900">
-                  Analyzed Scenes & Dialogue Timeline
+                  Analyzed Scenes &amp; Dialogue Timeline
                 </h2>
                 <p className="text-xs text-slate-500 myanmar-text">
                   အရေးကြီး Action Scene နှင့် Dialogue များကို ရွေးချယ်ထားပြီး မလိုအပ်သော Filler Scene များကို ဖယ်ရှားနိုင်ပါသည်။

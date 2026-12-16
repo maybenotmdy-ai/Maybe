@@ -44,6 +44,22 @@ export const VideoImportScreen: React.FC<VideoImportScreenProps> = ({
 
   async function handleFileSelected(file: File) {
     setError(null);
+
+    const extMatch = file.name.toLowerCase().match(/\.(mp4|mov|mkv|webm|m4v)$/);
+    const isVideoMime = !file.type || file.type.startsWith('video/');
+    if (!extMatch && !isVideoMime) {
+      setError('မမှန်ကန်သော ဖိုင်အမျိုးအစားဖြစ်ပါသည်။ MP4, MOV, MKV, WebM Video ဖိုင်များကိုသာ ထည့်သွင်းပါ။');
+      return;
+    }
+    if (file.size <= 0) {
+      setError('Video ဖိုင်အရွယ်အစား 0 bytes ဖြစ်နေပါသည်။');
+      return;
+    }
+    if (file.size > 500 * 1024 * 1024) {
+      setError('Video ဖိုင်အရွယ်အစား 500 MB ထက် ကျော်လွန်နေပါသည်။');
+      return;
+    }
+
     setUploading(true);
     setUploadProgress(10);
 
@@ -61,7 +77,7 @@ export const VideoImportScreen: React.FC<VideoImportScreenProps> = ({
       });
       setUploadProgress(45);
 
-      // 3. Upload to server workspace for Gemini AI analysis & FFmpeg MP4 rendering
+      // 3. Upload & probe on server workspace (codec, resolution, duration, audio track)
       const formData = new FormData();
       formData.append('video', file);
 
@@ -70,6 +86,9 @@ export const VideoImportScreen: React.FC<VideoImportScreenProps> = ({
         probedDuration: number;
         probedWidth: number;
         probedHeight: number;
+        videoCodec?: string;
+        audioCodec?: string;
+        hasAudio?: boolean;
       }>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open('POST', '/api/videos/upload');
@@ -119,6 +138,9 @@ export const VideoImportScreen: React.FC<VideoImportScreenProps> = ({
           width: finalWidth,
           height: finalHeight,
           serverVideoId: uploadResult.serverVideoId,
+          videoCodec: uploadResult.videoCodec,
+          audioCodec: uploadResult.audioCodec,
+          hasAudio: uploadResult.hasAudio,
         },
         // Reset downstream outputs if a new source video is imported
         analysis: undefined,
@@ -307,9 +329,11 @@ export const VideoImportScreen: React.FC<VideoImportScreenProps> = ({
                   </dd>
                 </div>
                 <div className="py-2.5 flex items-center justify-between">
-                  <dt className="text-slate-500">Format</dt>
+                  <dt className="text-slate-500">Format &amp; Codec</dt>
                   <dd className="font-mono text-xs text-slate-700">
                     {project.video.mimeType}
+                    {project.video.videoCodec ? ` · ${project.video.videoCodec}` : ''}
+                    {project.video.audioCodec ? ` / ${project.video.audioCodec}` : ''}
                   </dd>
                 </div>
               </dl>

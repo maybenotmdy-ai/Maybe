@@ -67,6 +67,21 @@ export const VoiceoverStudioScreen: React.FC<VoiceoverStudioScreenProps> = ({
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   const vs = project.voiceSettings;
+  const schemaVoices = capabilities?.naraSchema?.voices || [];
+  const dynamicNaraVoices =
+    schemaVoices.length > 0
+      ? schemaVoices.map((voiceName) => {
+          const known = NARA_VOICE_OPTIONS.find((v) => v.voiceName === voiceName);
+          if (known) return known;
+          return {
+            voiceName,
+            gender: 'female' as const,
+            label: `${voiceName} (Nara Schema)`,
+            desc: 'Hugging Face Nara Mini V1 API Schema Voice',
+          };
+        })
+      : NARA_VOICE_OPTIONS;
+
   const naraEndpointConfigured = Boolean(
     capabilities?.naraConfigured ||
       (appSettings.naraEndpointUrl && appSettings.naraEndpointUrl.trim().startsWith('https://'))
@@ -257,7 +272,7 @@ export const VoiceoverStudioScreen: React.FC<VoiceoverStudioScreenProps> = ({
 
   const keptSegments = project.segments.filter((s) => s.keep);
   const voicedCount = keptSegments.filter((s) => Boolean(s.audioId)).length;
-  const activeVoicePool = vs.engine === 'nara-mini-v1' ? NARA_VOICE_OPTIONS : GEMINI_VOICE_OPTIONS;
+  const activeVoicePool = vs.engine === 'nara-mini-v1' ? dynamicNaraVoices : GEMINI_VOICE_OPTIONS;
   const filteredVoices = activeVoicePool.filter((v) => v.gender === vs.gender);
 
   return (
@@ -308,10 +323,10 @@ export const VoiceoverStudioScreen: React.FC<VoiceoverStudioScreenProps> = ({
             <button
               type="button"
               onClick={() => {
-                const match = NARA_VOICE_OPTIONS.find((v) => v.gender === vs.gender);
+                const match = dynamicNaraVoices.find((v) => v.gender === vs.gender);
                 updateVoiceSettings({
                   engine: 'nara-mini-v1',
-                  voiceName: match ? match.voiceName : 'ko-banyar',
+                  voiceName: match ? match.voiceName : dynamicNaraVoices[0]?.voiceName || 'shoon',
                 });
               }}
               className={`text-left p-4 rounded-xl border transition-colors cursor-pointer ${
@@ -327,11 +342,11 @@ export const VoiceoverStudioScreen: React.FC<VoiceoverStudioScreenProps> = ({
                     naraEndpointConfigured ? 'text-emerald-700' : 'text-amber-700'
                   }`}
                 >
-                  {naraEndpointConfigured ? 'HTTPS Configured' : 'NOT CONNECTED'}
+                  {naraEndpointConfigured ? 'HF Space Ready' : 'Checking Space'}
                 </span>
               </div>
               <p className="text-xs text-slate-600 myanmar-text mt-1">
-                Nara Mini V1 သည် <span className="font-mono">NARA_MINI_URL</span> Public HTTPS Endpoint မှတစ်ဆင့် ချိတ်ဆက်သည့် Myanmar TTS Engine ဖြစ်ပါသည်။
+                Hugging Face Nara Mini V1 TTS Space (<span className="font-mono">/generate</span>) မှတစ်ဆင့် မြန်မာအသံ WAV ထုတ်ပေးသည့် Primary TTS Engine ဖြစ်ပါသည်။
               </p>
             </button>
 

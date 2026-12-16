@@ -22,6 +22,16 @@ export interface VideoMetadata {
   mimeType: string;
   thumbnailDataUrl: string;
   serverVideoId?: string;
+  videoCodec?: string;
+  audioCodec?: string;
+  hasAudio?: boolean;
+}
+
+export interface TranscriptUtterance {
+  speaker: string;
+  startSec: number;
+  endSec: number;
+  text: string;
 }
 
 export interface AnalyzedCharacter {
@@ -54,6 +64,40 @@ export interface MovieAnalysis {
   characters: AnalyzedCharacter[];
   scenes: AnalyzedScene[];
   analyzedAt: number;
+  transcript?: TranscriptUtterance[];
+}
+
+export interface PipelineJobStatus {
+  jobId: string;
+  serverVideoId: string;
+  scriptStyle: 'natural' | 'suspense' | 'dramatic' | 'light';
+  status: 'queued' | 'processing' | 'completed' | 'failed' | 'cancelled';
+  stageKey: string;
+  stepIndex: number;
+  totalSteps: number;
+  progress: number;
+  message: string;
+  error?: string;
+  result?: {
+    videoInfo: {
+      durationSec: number;
+      width: number;
+      height: number;
+      fileSize: number;
+      formatName: string;
+      videoCodec: string;
+      audioCodec: string;
+      hasAudio: boolean;
+    };
+    transcript: {
+      id: string;
+      fullText: string;
+      utterances: TranscriptUtterance[];
+      speakerCount: number;
+    };
+    analysis: MovieAnalysis;
+    segments: RecapSegment[];
+  };
 }
 
 export type SyncMode = 'fit-video' | 'hold-last-frame' | 'exact';
@@ -162,6 +206,13 @@ export interface SystemCapabilities {
   notoMyanmarAvailable: boolean;
   naraBundled: boolean;
   naraConfigured?: boolean;
+  naraSchema?: {
+    spaceUrl: string;
+    endpointPath: string;
+    voices: string[];
+    defaultVoice: string;
+    hfTokenConfigured: boolean;
+  };
   freeTierModels: {
     analysis: string;
     script: string;

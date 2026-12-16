@@ -3,13 +3,21 @@ import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
 import type { ProviderId, ProviderTestResult } from '../src/types.ts';
-import { ai, formatGeminiError, getGeminiConfigured } from './geminiService.ts';
-import { validateExternalEndpointUrl } from './urlSecurity.ts';
+import { formatGeminiError, getGeminiConfigured } from './geminiService.ts';
+import {
+  DEFAULT_NARA_SPACE_URL,
+  inspectNaraGradioSchema,
+  isHfTokenConfigured,
+  NaraApiError,
+  resolveNaraSpaceBaseUrl,
+  synthesizeWithNaraGradio,
+} from './naraService.ts';
 
 const execFileAsync = promisify(execFile);
 
 export async function testGeminiConnection(): Promise<ProviderTestResult> {
-  if (!getGeminiConfigured()) {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
     return {
       provider: 'gemini',
       name: 'Gemini AI (Video, Script & TTS)',
@@ -23,37 +31,62 @@ export async function testGeminiConnection(): Promise<ProviderTestResult> {
   }
 
   try {
-    const res = await Promise.race([
-      ai.interactions.create({
-        model: 'gemini-4-hydrogen',
-        input: 'Reply with exactly: OK',
-        generation_config: { thinking_level: 'low' },
-        store: false,
-      }),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('Gemini connection test timed out after 10s.')), 10000)
-      ),
-    ]);
-    const text = res.output_text?.trim() || '';
-    if (!text) {
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=5', {
+      method: 'GET',
+      headers: {
+        'x-goog-api-key': apiKey,
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (res.status === 400 || res.status === 401 || res.status === 403) {
       return {
         provider: 'gemini',
         name: 'Gemini AI (Video, Script & TTS)',
         optional: false,
         status: 'failed',
         ok: false,
-        code: 'EMPTY_RESPONSE',
-        message: 'Gemini returned an empty response.',
+        code: 'AUTH_FAILED',
+        message: 'Gemini API authentication failed. Please verify GEMINI_API_KEY in Settings > Secrets.',
         checkedAt: Date.now(),
       };
     }
+
+    if (res.status === 429) {
+      return {
+        provider: 'gemini',
+        name: 'Gemini AI (Video, Script & TTS)',
+        optional: false,
+        status: 'failed',
+        ok: false,
+        code: 'RATE_LIMITED',
+        message: 'Gemini API rate limit reached. Please wait a moment and retry.',
+        checkedAt: Date.now(),
+      };
+    }
+
+    if (!res.ok) {
+      return {
+        provider: 'gemini',
+        name: 'Gemini AI (Video, Script & TTS)',
+        optional: false,
+        status: 'failed',
+        ok: false,
+        code: `HTTP_${res.status}`,
+        message: `Gemini API returned HTTP ${res.status}.`,
+        checkedAt: Date.now(),
+      };
+    }
+
+    const data = (await res.json()) as { models?: Array<{ name: string }> };
+    const count = data.models?.length || 0;
     return {
       provider: 'gemini',
       name: 'Gemini AI (Video, Script & TTS)',
       optional: false,
       status: 'connected',
       ok: true,
-      message: 'Authenticated and verified live response with gemini-4-hydrogen.',
+      message: `Authenticated with Gemini API (${count}+ models accessible).`,
       details: 'Server-side GEMINI_API_KEY active',
       checkedAt: Date.now(),
     };
@@ -177,10 +210,61 @@ export async function testGroqConnection(): Promise<ProviderTestResult> {
   }
 }
 
+let cachedGroqModel: { id: string; fetchedAt: number } | null = null;
+
+async function resolveGroqChatModel(apiKey: string, signal?: AbortSignal): Promise<string> {
+  if (cachedGroqModel && Date.now() - cachedGroqModel.fetchedAt < 5 * 60 * 1000) {
+    return cachedGroqModel.id;
+  }
+
+  try {
+    const res = await fetch('https://api.groq.com/openai/v1/models', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: signal || AbortSignal.timeout(8000),
+    });
+    if (res.ok) {
+      const json = (await res.json()) as { data?: Array<{ id: string }> };
+      const ids = (json.data || []).map((m) => m.id);
+      const preferred = [
+        'openai/gpt-oss-120b',
+        'llama-3.3-70b-versatile',
+        'qwen/qwen3-32b',
+        'openai/gpt-oss-20b',
+        'llama-3.1-8b-instant',
+      ];
+      for (const p of preferred) {
+        if (ids.includes(p)) {
+          cachedGroqModel = { id: p, fetchedAt: Date.now() };
+          return p;
+        }
+      }
+      const fallback = ids.find(
+        (id) =>
+          !id.includes('whisper') &&
+          !id.includes('guard') &&
+          !id.includes('safeguard') &&
+          !id.includes('tts')
+      );
+      if (fallback) {
+        cachedGroqModel = { id: fallback, fetchedAt: Date.now() };
+        return fallback;
+      }
+    }
+  } catch {
+    // Fall back to default model below
+  }
+
+  return 'openai/gpt-oss-120b';
+}
+
 export async function callGroqChat(params: {
   prompt: string;
   systemPrompt?: string;
   model?: string;
+  jsonMode?: boolean;
+  temperature?: number;
+  signal?: AbortSignal;
 }) {
   const apiKey = process.env.GROQ_API_KEY?.trim();
   if (!apiKey) {
@@ -193,6 +277,11 @@ export async function callGroqChat(params: {
     throw err;
   }
 
+  const chosenModel = params.model || (await resolveGroqChatModel(apiKey, params.signal));
+  const combinedSignal = params.signal
+    ? AbortSignal.any([params.signal, AbortSignal.timeout(45000)])
+    : AbortSignal.timeout(45000);
+
   const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
     method: 'POST',
     headers: {
@@ -200,15 +289,26 @@ export async function callGroqChat(params: {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      model: params.model || 'llama-3.3-70b-versatile',
+      model: chosenModel,
       messages: [
         ...(params.systemPrompt ? [{ role: 'system', content: params.systemPrompt }] : []),
         { role: 'user', content: params.prompt },
       ],
-      temperature: 0.4,
+      temperature: params.temperature ?? 0.3,
+      ...(params.jsonMode ? { response_format: { type: 'json_object' } } : {}),
     }),
-    signal: AbortSignal.timeout(20000),
+    signal: combinedSignal,
   });
+
+  if (res.status === 401 || res.status === 403) {
+    const err = new Error('Groq API authentication failed. Please verify GROQ_API_KEY in Settings > Secrets.') as Error & {
+      statusCode?: number;
+      code?: string;
+    };
+    err.statusCode = res.status;
+    err.code = 'AUTH_FAILED';
+    throw err;
+  }
 
   if (res.status === 429) {
     const retry = res.headers.get('retry-after') || 'shortly';
@@ -322,11 +422,22 @@ export async function testAssemblyAiConnection(): Promise<ProviderTestResult> {
   }
 }
 
+export interface AssemblyAiTranscriptResult {
+  id: string;
+  status: string;
+  text?: string;
+  words?: Array<{ text: string; start: number; end: number; speaker?: string }>;
+  utterances?: Array<{ speaker: string; text: string; start: number; end: number }>;
+  error?: string;
+}
+
 export async function transcribeWithAssemblyAi(params: {
   filePath: string;
   isVideo?: boolean;
   workDir: string;
-}) {
+  signal?: AbortSignal;
+  onStatus?: (status: string) => void;
+}): Promise<AssemblyAiTranscriptResult> {
   const apiKey = process.env.ASSEMBLYAI_API_KEY?.trim();
   if (!apiKey) {
     const err = new Error('ASSEMBLYAI_API_KEY is not configured in server secrets.') as Error & {
@@ -342,7 +453,7 @@ export async function transcribeWithAssemblyAi(params: {
   let cleanup = false;
 
   if (params.isVideo) {
-    audioPath = path.join(params.workDir, `aai_${Date.now()}.mp3`);
+    audioPath = path.join(params.workDir, `aai_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.mp3`);
     await execFileAsync('ffmpeg', [
       '-y',
       '-i',
@@ -352,6 +463,8 @@ export async function transcribeWithAssemblyAi(params: {
       '1',
       '-ar',
       '16000',
+      '-c:a',
+      'libmp3lame',
       '-b:a',
       '64k',
       audioPath,
@@ -360,7 +473,15 @@ export async function transcribeWithAssemblyAi(params: {
   }
 
   try {
+    if (params.signal?.aborted) {
+      throw new Error('JOB_CANCELLED');
+    }
+
     const audioBytes = fs.readFileSync(audioPath);
+    const uploadSignal = params.signal
+      ? AbortSignal.any([params.signal, AbortSignal.timeout(45000)])
+      : AbortSignal.timeout(45000);
+
     const uploadRes = await fetch('https://api.assemblyai.com/v2/upload', {
       method: 'POST',
       headers: {
@@ -368,14 +489,21 @@ export async function transcribeWithAssemblyAi(params: {
         'Content-Type': 'application/octet-stream',
       },
       body: audioBytes,
-      signal: AbortSignal.timeout(30000),
+      signal: uploadSignal,
     });
 
+    if (uploadRes.status === 401 || uploadRes.status === 403) {
+      throw new Error('AssemblyAI authentication failed during audio upload.');
+    }
     if (!uploadRes.ok) {
       throw new Error(`AssemblyAI audio upload failed (${uploadRes.status}).`);
     }
 
     const { upload_url } = (await uploadRes.json()) as { upload_url: string };
+
+    const txSignal = params.signal
+      ? AbortSignal.any([params.signal, AbortSignal.timeout(20000)])
+      : AbortSignal.timeout(20000);
 
     const txRes = await fetch('https://api.assemblyai.com/v2/transcript', {
       method: 'POST',
@@ -388,33 +516,41 @@ export async function transcribeWithAssemblyAi(params: {
         speaker_labels: true,
         speech_models: ['universal-2'],
       }),
-      signal: AbortSignal.timeout(15000),
+      signal: txSignal,
     });
 
     if (txRes.status === 429) {
       throw new Error('AssemblyAI rate limit exceeded during transcription request.');
     }
     if (!txRes.ok) {
-      throw new Error(`AssemblyAI transcription request failed (${txRes.status}).`);
+      const txt = await txRes.text().catch(() => '');
+      throw new Error(`AssemblyAI transcription request failed (${txRes.status}): ${txt.slice(0, 160)}`);
     }
 
     const tx = (await txRes.json()) as { id: string; status: string };
+    params.onStatus?.(tx.status || 'queued');
 
-    // Poll up to 45 seconds for transcription result
-    for (let i = 0; i < 15; i++) {
-      await new Promise((r) => setTimeout(r, 3000));
+    // Poll up to 150 seconds (60 * 2.5s) for transcription result
+    for (let i = 0; i < 60; i++) {
+      if (params.signal?.aborted) {
+        throw new Error('JOB_CANCELLED');
+      }
+      await new Promise((r) => setTimeout(r, 2500));
+      if (params.signal?.aborted) {
+        throw new Error('JOB_CANCELLED');
+      }
+
       const pollRes = await fetch(`https://api.assemblyai.com/v2/transcript/${encodeURIComponent(tx.id)}`, {
         headers: { Authorization: apiKey },
+        signal: params.signal
+          ? AbortSignal.any([params.signal, AbortSignal.timeout(15000)])
+          : AbortSignal.timeout(15000),
       });
+
       if (!pollRes.ok) continue;
-      const pollData = (await pollRes.json()) as {
-        id: string;
-        status: string;
-        text?: string;
-        words?: Array<{ text: string; start: number; end: number; speaker?: string }>;
-        utterances?: Array<{ speaker: string; text: string; start: number; end: number }>;
-        error?: string;
-      };
+      const pollData = (await pollRes.json()) as AssemblyAiTranscriptResult;
+      params.onStatus?.(pollData.status);
+
       if (pollData.status === 'completed') {
         return pollData;
       }
@@ -423,7 +559,7 @@ export async function transcribeWithAssemblyAi(params: {
       }
     }
 
-    return { id: tx.id, status: 'processing', message: 'Transcription queued and processing.' };
+    throw new Error('AssemblyAI transcription timed out while waiting for completion.');
   } finally {
     if (cleanup && fs.existsSync(audioPath)) {
       fs.unlinkSync(audioPath);
@@ -432,82 +568,18 @@ export async function transcribeWithAssemblyAi(params: {
 }
 
 export async function testNaraMiniV1Connection(overrideUrl?: string): Promise<ProviderTestResult> {
-  const targetUrl = (
-    overrideUrl ||
-    process.env.NARA_MINI_URL ||
-    process.env.NARA_MINI_V1_URL ||
-    ''
-  ).trim();
-
-  if (!targetUrl) {
-    return {
-      provider: 'nara',
-      name: 'Nara Mini V1 (Myanmar TTS)',
-      optional: false,
-      status: 'not_connected',
-      ok: false,
-      code: 'NARA_NOT_CONNECTED',
-      message:
-        'NOT CONNECTED — No public HTTPS Nara Mini V1 server URL (NARA_MINI_URL) is configured. Loopback (127.0.0.1 / localhost) and private IPs are blocked.',
-      details:
-        'To connect: Deploy YeeNyunn/nara-mini-v1 on a public HTTPS host (e.g. Cloud Run, VPS with TLS/Nginx, or Cloudflare Tunnel) and set NARA_MINI_URL="https://your-host.example.com/tts" in Server Secrets.',
-      checkedAt: Date.now(),
-    };
-  }
-
-  const check = validateExternalEndpointUrl(targetUrl, { requireHttps: true });
-  if (!check.valid || !check.parsed) {
-    return {
-      provider: 'nara',
-      name: 'Nara Mini V1 (Myanmar TTS)',
-      optional: false,
-      status: 'failed',
-      ok: false,
-      code: 'INVALID_ENDPOINT_URL',
-      message: check.error || 'Invalid Nara Mini V1 URL. A public https:// URL is required.',
-      checkedAt: Date.now(),
-    };
-  }
-
   try {
-    const res = await fetch(check.parsed.toString(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text: 'မင်္ဂလာပါ',
-        voice: 'shoon',
-        language: 'my-MM',
-      }),
-      signal: AbortSignal.timeout(8000),
+    const schema = await inspectNaraGradioSchema(overrideUrl, { forceRefresh: true });
+    const testResult = await synthesizeWithNaraGradio({
+      text: 'မင်္ဂလာပါ',
+      voiceName: schema.defaultVoice,
+      normalizeNumbers: schema.normalizeNumbersDefault,
+      endpointOverride: overrideUrl,
     });
 
-    if (!res.ok) {
-      return {
-        provider: 'nara',
-        name: 'Nara Mini V1 (Myanmar TTS)',
-        optional: false,
-        status: 'failed',
-        ok: false,
-        code: `HTTP_${res.status}`,
-        message: `Nara Mini V1 HTTPS endpoint responded with HTTP ${res.status}. Audio generation was not confirmed.`,
-        checkedAt: Date.now(),
-      };
-    }
-
-    const contentType = res.headers.get('content-type') || '';
-    const bytes = await res.arrayBuffer();
-    if (!contentType.includes('audio') && bytes.byteLength < 100) {
-      return {
-        provider: 'nara',
-        name: 'Nara Mini V1 (Myanmar TTS)',
-        optional: false,
-        status: 'failed',
-        ok: false,
-        code: 'INVALID_AUDIO_RESPONSE',
-        message: 'Nara Mini V1 HTTPS endpoint did not return valid audio bytes.',
-        checkedAt: Date.now(),
-      };
-    }
+    const tokenNote = isHfTokenConfigured()
+      ? 'HF_TOKEN Bearer auth active'
+      : 'Public Space access (add HF_TOKEN in Secrets for higher quota/private Spaces)';
 
     return {
       provider: 'nara',
@@ -515,18 +587,31 @@ export async function testNaraMiniV1Connection(overrideUrl?: string): Promise<Pr
       optional: false,
       status: 'connected',
       ok: true,
-      message: `Connected to Nara Mini V1 HTTPS endpoint and verified Myanmar audio generation (${bytes.byteLength} bytes).`,
+      message: `Connected to ${schema.spaceUrl} (${schema.endpointPath}) and generated verified Myanmar audio (${testResult.audioBuffer.byteLength} bytes).`,
+      details: `Voices: ${schema.voices.join(', ')} · ${tokenNote}`,
       checkedAt: Date.now(),
     };
   } catch (err) {
+    if (err instanceof NaraApiError) {
+      return {
+        provider: 'nara',
+        name: 'Nara Mini V1 (Myanmar TTS)',
+        optional: false,
+        status: 'failed',
+        ok: false,
+        code: err.code,
+        message: err.message,
+        checkedAt: Date.now(),
+      };
+    }
     return {
       provider: 'nara',
       name: 'Nara Mini V1 (Myanmar TTS)',
       optional: false,
       status: 'failed',
       ok: false,
-      code: 'NETWORK_ERROR',
-      message: err instanceof Error ? err.message : 'Unable to reach Nara Mini V1 HTTPS endpoint.',
+      code: 'NARA_ERROR',
+      message: err instanceof Error ? err.message : 'Unable to reach Nara Mini V1 Hugging Face Space.',
       checkedAt: Date.now(),
     };
   }
@@ -644,15 +729,13 @@ export function getInitialProviderStatuses(naraOverrideUrl?: string): ProviderTe
   const hasGroq = Boolean(process.env.GROQ_API_KEY?.trim());
   const hasAssembly = Boolean(process.env.ASSEMBLYAI_API_KEY?.trim());
   const hasCf = Boolean(process.env.CLOUDFLARE_API_TOKEN?.trim() && process.env.CLOUDFLARE_ACCOUNT_ID?.trim());
-  const rawNaraUrl = (
-    naraOverrideUrl ||
-    process.env.NARA_MINI_URL ||
-    process.env.NARA_MINI_V1_URL ||
-    ''
-  ).trim();
-  const naraCheck = rawNaraUrl
-    ? validateExternalEndpointUrl(rawNaraUrl, { requireHttps: true })
-    : { valid: false };
+  const hasHfToken = isHfTokenConfigured();
+  let resolvedNaraUrl = DEFAULT_NARA_SPACE_URL;
+  try {
+    resolvedNaraUrl = resolveNaraSpaceBaseUrl(naraOverrideUrl);
+  } catch {
+    resolvedNaraUrl = DEFAULT_NARA_SPACE_URL;
+  }
 
   return [
     {
@@ -691,14 +774,10 @@ export function getInitialProviderStatuses(naraOverrideUrl?: string): ProviderTe
       optional: false,
       status: 'not_connected',
       ok: false,
-      message: naraCheck.valid
-        ? 'Public HTTPS NARA_MINI_URL endpoint detected. Click Test Connection to verify Myanmar audio output.'
-        : rawNaraUrl
-        ? `NOT CONNECTED — Current endpoint blocked (${naraCheck.error || 'Requires public https:// URL'}).`
-        : 'NOT CONNECTED — Requires public HTTPS NARA_MINI_URL backend endpoint (no localhost/127.0.0.1).',
-      details: naraCheck.valid
-        ? undefined
-        : 'Deploy YeeNyunn/nara-mini-v1 on Cloud Run, a TLS-secured VPS, or Cloudflare Tunnel and set NARA_MINI_URL="https://.../tts".',
+      message: `Hugging Face Space ready (${resolvedNaraUrl}). Click Test Connection to inspect /gradio_api/info and verify Myanmar WAV output.`,
+      details: hasHfToken
+        ? 'HF_TOKEN detected in server secrets (Bearer auth active).'
+        : 'HF_TOKEN not set in server secrets (will use public Space access; set HF_TOKEN in Secrets if required).',
     },
     {
       provider: 'cloudflare',
