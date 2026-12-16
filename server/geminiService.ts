@@ -3,6 +3,7 @@ import { execFile } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
+import { validateExternalEndpointUrl } from './urlSecurity.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -369,17 +370,32 @@ export async function synthesizeVoiceover(params: {
   const finalWavPath = path.join(params.audioDir, `${audioId}.wav`);
 
   if (params.engine === 'nara-mini-v1') {
-    const endpoint = params.naraEndpointUrl?.trim();
+    const endpoint = (
+      params.naraEndpointUrl ||
+      process.env.NARA_MINI_URL ||
+      process.env.NARA_MINI_V1_URL ||
+      ''
+    ).trim();
     if (!endpoint) {
       const error = new Error(
-        'Nara Mini V1 SDK/Model is not bundled in this runtime. Please configure your external Nara Mini V1 HTTP endpoint in App Settings, or switch to the active Gemini Neural TTS engine.'
+        'Nara Mini V1 is NOT CONNECTED. No public HTTPS backend endpoint (NARA_MINI_URL) is configured. Deploy your Nara Mini V1 TTS service over HTTPS and set NARA_MINI_URL in server secrets or App Settings.'
       );
       (error as Error & { statusCode?: number; code?: string }).statusCode = 501;
-      (error as Error & { statusCode?: number; code?: string }).code = 'NARA_NOT_CONFIGURED';
+      (error as Error & { statusCode?: number; code?: string }).code = 'NARA_NOT_CONNECTED';
       throw error;
     }
 
-    const res = await fetch(endpoint, {
+    const urlCheck = validateExternalEndpointUrl(endpoint, { requireHttps: true });
+    if (!urlCheck.valid || !urlCheck.parsed) {
+      const error = new Error(
+        urlCheck.error || 'Invalid Nara Mini V1 URL. Must be a public https:// endpoint.'
+      );
+      (error as Error & { statusCode?: number; code?: string }).statusCode = 400;
+      (error as Error & { statusCode?: number; code?: string }).code = 'INVALID_NARA_URL';
+      throw error;
+    }
+
+    const res = await fetch(urlCheck.parsed.toString(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -389,13 +405,17 @@ export async function synthesizeVoiceover(params: {
         style: params.style,
         language: 'my-MM',
       }),
+      signal: AbortSignal.timeout(15000),
     });
 
     if (!res.ok) {
-      throw new Error(`Nara Mini V1 endpoint returned HTTP ${res.status}: ${await res.text()}`);
+      throw new Error(`Nara Mini V1 HTTPS endpoint returned HTTP ${res.status}: ${await res.text()}`);
     }
 
     const arrayBuf = await res.arrayBuffer();
+    if (arrayBuf.byteLength < 44) {
+      throw new Error('Nara Mini V1 HTTPS endpoint returned empty or invalid audio data.');
+    }
     fs.writeFileSync(finalWavPath, Buffer.from(arrayBuf));
     const measuredDurationSec = await measureWavDurationSec(finalWavPath);
     return {

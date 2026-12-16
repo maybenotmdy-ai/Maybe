@@ -11,10 +11,10 @@ const ACTIVE_PROJECT_KEY = 'nt_recap_active_project_id';
 
 export const DEFAULT_SETTINGS: AppSettings = {
   defaultVoice: {
-    engine: 'gemini-tts',
+    engine: 'nara-mini-v1',
     model: 'gemini-3.8-flash-tts',
     gender: 'male',
-    voiceName: 'Charon',
+    voiceName: 'ko-banyar',
     speed: 1.0,
     volume: 100,
     style: 'natural',

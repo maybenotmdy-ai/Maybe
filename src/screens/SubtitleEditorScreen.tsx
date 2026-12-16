@@ -178,7 +178,7 @@ export const SubtitleEditorScreen: React.FC<SubtitleEditorScreenProps> = ({
                     key={pos}
                     type="button"
                     onClick={() => updateStyle({ position: pos })}
-                    className={`py-2 min-h-[38px] rounded-lg text-xs font-semibold capitalize cursor-pointer ${
+                    className={`py-2 min-h-[44px] rounded-lg text-xs font-semibold capitalize cursor-pointer ${
                       style.position === pos ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
                     }`}
                   >

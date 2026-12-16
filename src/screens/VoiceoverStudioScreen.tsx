@@ -24,7 +24,19 @@ interface VoiceoverStudioScreenProps {
   onGoToSettings: () => void;
 }
 
-const VOICE_OPTIONS: Array<{
+const NARA_VOICE_OPTIONS: Array<{
+  voiceName: string;
+  gender: 'male' | 'female';
+  label: string;
+  desc: string;
+}> = [
+  { voiceName: 'ko-banyar', gender: 'male', label: 'Ko Banyar (Nara Male)', desc: 'Nara Mini V1 အမျိုးသား ဇာတ်လမ်းပြောအသံ' },
+  { voiceName: 'htet-myat', gender: 'male', label: 'Htet Myat (Nara Male)', desc: 'Nara Mini V1 ကြည်လင်သည့် အမျိုးသားအသံ' },
+  { voiceName: 'shoon', gender: 'female', label: 'Shoon (Nara Female)', desc: 'Nara Mini V1 သဘာဝကျသည့် အမျိုးသမီးအသံ' },
+  { voiceName: 'thazin', gender: 'female', label: 'Thazin (Nara Female)', desc: 'Nara Mini V1 နွေးထွေးသည့် အမျိုးသမီးအသံ' },
+];
+
+const GEMINI_VOICE_OPTIONS: Array<{
   voiceName: string;
   gender: 'male' | 'female';
   label: string;
@@ -55,7 +67,10 @@ export const VoiceoverStudioScreen: React.FC<VoiceoverStudioScreenProps> = ({
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   const vs = project.voiceSettings;
-  const naraConfigured = Boolean(appSettings.naraEndpointUrl && appSettings.naraEndpointUrl.trim().length > 0);
+  const naraEndpointConfigured = Boolean(
+    capabilities?.naraConfigured ||
+      (appSettings.naraEndpointUrl && appSettings.naraEndpointUrl.trim().startsWith('https://'))
+  );
 
   function updateVoiceSettings(patch: Partial<VoiceSettings>) {
     onUpdateProject({
@@ -242,7 +257,8 @@ export const VoiceoverStudioScreen: React.FC<VoiceoverStudioScreenProps> = ({
 
   const keptSegments = project.segments.filter((s) => s.keep);
   const voicedCount = keptSegments.filter((s) => Boolean(s.audioId)).length;
-  const filteredVoices = VOICE_OPTIONS.filter((v) => v.gender === vs.gender);
+  const activeVoicePool = vs.engine === 'nara-mini-v1' ? NARA_VOICE_OPTIONS : GEMINI_VOICE_OPTIONS;
+  const filteredVoices = activeVoicePool.filter((v) => v.gender === vs.gender);
 
   return (
     <div className="space-y-6">
@@ -284,34 +300,20 @@ export const VoiceoverStudioScreen: React.FC<VoiceoverStudioScreenProps> = ({
         </div>
       </div>
 
-      {/* Engine Selection & Honest Nara Mini V1 Disclosure */}
+      {/* Engine Selection & Honest Nara Mini V1 Status */}
       <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-5">
         <div className="space-y-2">
           <p className="text-xs font-semibold text-slate-500">Voice Engine</p>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <button
               type="button"
-              onClick={() => updateVoiceSettings({ engine: 'gemini-tts' })}
-              className={`text-left p-4 rounded-xl border transition-colors cursor-pointer ${
-                vs.engine === 'gemini-tts'
-                  ? 'bg-blue-50 border-blue-500 text-blue-950'
-                  : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-white'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-sm font-semibold">Gemini Neural TTS (Active)</span>
-                <span className="text-xs font-medium text-emerald-700">
-                  {capabilities?.geminiConfigured ? 'Connected' : 'Check Key'}
-                </span>
-              </div>
-              <p className="text-xs text-slate-600 myanmar-text mt-1">
-                မြန်မာ Unicode စကားပြောအသံထွက်ကို Server မှတစ်ဆင့် တိုက်ရိုက် Real WAV ထုတ်ပေးသည့် Engine ဖြစ်ပါသည်။
-              </p>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => updateVoiceSettings({ engine: 'nara-mini-v1' })}
+              onClick={() => {
+                const match = NARA_VOICE_OPTIONS.find((v) => v.gender === vs.gender);
+                updateVoiceSettings({
+                  engine: 'nara-mini-v1',
+                  voiceName: match ? match.voiceName : 'ko-banyar',
+                });
+              }}
               className={`text-left p-4 rounded-xl border transition-colors cursor-pointer ${
                 vs.engine === 'nara-mini-v1'
                   ? 'bg-blue-50 border-blue-500 text-blue-950'
@@ -319,26 +321,56 @@ export const VoiceoverStudioScreen: React.FC<VoiceoverStudioScreenProps> = ({
               }`}
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="text-sm font-semibold">Nara Mini V1</span>
-                <span className="text-xs font-medium text-amber-700">
-                  {naraConfigured ? 'External URL Set' : 'External Required'}
+                <span className="text-sm font-semibold">Nara Mini V1 (Selected TTS)</span>
+                <span
+                  className={`text-xs font-semibold ${
+                    naraEndpointConfigured ? 'text-emerald-700' : 'text-amber-700'
+                  }`}
+                >
+                  {naraEndpointConfigured ? 'HTTPS Configured' : 'NOT CONNECTED'}
                 </span>
               </div>
               <p className="text-xs text-slate-600 myanmar-text mt-1">
-                Nara Mini V1 Model/SDK သည် ဤ Runtime ထဲတွင် တိုက်ရိုက်မပါဝင်ပါ။ ကိုယ်ပိုင် Nara Mini V1 HTTP Endpoint ရှိမှသာ ချိတ်ဆက်သုံးနိုင်ပါမည်။
+                Nara Mini V1 သည် <span className="font-mono">NARA_MINI_URL</span> Public HTTPS Endpoint မှတစ်ဆင့် ချိတ်ဆက်သည့် Myanmar TTS Engine ဖြစ်ပါသည်။
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const match = GEMINI_VOICE_OPTIONS.find((v) => v.gender === vs.gender);
+                updateVoiceSettings({
+                  engine: 'gemini-tts',
+                  voiceName: match ? match.voiceName : 'Charon',
+                });
+              }}
+              className={`text-left p-4 rounded-xl border transition-colors cursor-pointer ${
+                vs.engine === 'gemini-tts'
+                  ? 'bg-blue-50 border-blue-500 text-blue-950'
+                  : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-white'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-semibold">Gemini Neural TTS</span>
+                <span className="text-xs font-medium text-emerald-700">
+                  {capabilities?.geminiConfigured ? 'Connected' : 'Check Key'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-600 myanmar-text mt-1">
+                မြန်မာ Unicode စကားပြောအသံထွက်ကို Server မှတစ်ဆင့် တိုက်ရိုက် Real WAV ထုတ်ပေးသည့် Optional Engine ဖြစ်ပါသည်။
               </p>
             </button>
           </div>
         </div>
 
-        {vs.engine === 'nara-mini-v1' && !naraConfigured && (
+        {vs.engine === 'nara-mini-v1' && !naraEndpointConfigured && (
           <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
             <div className="flex items-start gap-3">
               <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
               <div className="text-xs text-amber-900 myanmar-text space-y-1">
-                <p className="font-semibold">Nara Mini V1 Access Requirement</p>
+                <p className="font-semibold">Nara Mini V1 — NOT CONNECTED</p>
                 <p>
-                  Nara Mini V1 API/SDK မပါဝင်သေးသဖြင့် အလုပ်လုပ်သကဲ့သို့ ဟန်ဆောင်မထားပါ။ App Settings တွင် သင့် Nara Mini V1 Server URL ထည့်သွင်းနိုင်သလို၊ Gemini Neural TTS ကို ရွေးချယ်၍ ယခုချက်ချင်း အသံထုတ်ယူနိုင်ပါသည်။
+                  Public Nara Mini V1 Server မချိတ်ဆက်ရသေးပါ (localhost, 127.0.0.1 နှင့် Private IP များကို AI Studio Security မှ ပိတ်ထားပါသည်)။ Google Cloud Run၊ TLS ပါသော VPS သို့မဟုတ် Cloudflare Tunnel HTTPS ဖြင့် Host လုပ်ပြီး <span className="font-mono font-semibold">NARA_MINI_URL</span> (<span className="font-mono">https://...</span>) ကို Settings တွင် ထည့်သွင်းပါ။
                 </p>
               </div>
             </div>
@@ -362,7 +394,7 @@ export const VoiceoverStudioScreen: React.FC<VoiceoverStudioScreenProps> = ({
                     key={g}
                     type="button"
                     onClick={() => {
-                      const firstMatch = VOICE_OPTIONS.find((v) => v.gender === g);
+                      const firstMatch = activeVoicePool.find((v) => v.gender === g);
                       updateVoiceSettings({
                         gender: g,
                         voiceName: firstMatch ? firstMatch.voiceName : vs.voiceName,

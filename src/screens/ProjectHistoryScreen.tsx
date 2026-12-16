@@ -90,7 +90,7 @@ export const ProjectHistoryScreen: React.FC<ProjectHistoryScreenProps> = ({
               key={st}
               type="button"
               onClick={() => setStatusFilter(st)}
-              className={`px-3 py-1.5 min-h-[36px] rounded-lg text-xs font-semibold capitalize whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-3 py-1.5 min-h-[44px] rounded-lg text-xs font-semibold capitalize whitespace-nowrap shrink-0 cursor-pointer ${
                 statusFilter === st ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
               }`}
             >

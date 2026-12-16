@@ -161,6 +161,7 @@ export interface SystemCapabilities {
   ffmpegAvailable: boolean;
   notoMyanmarAvailable: boolean;
   naraBundled: boolean;
+  naraConfigured?: boolean;
   freeTierModels: {
     analysis: string;
     script: string;
@@ -168,3 +169,25 @@ export interface SystemCapabilities {
     ttsExpressive: string;
   };
 }
+
+export type ProviderId = 'gemini' | 'groq' | 'assemblyai' | 'nara' | 'cloudflare';
+
+export type ProviderStatusState =
+  | 'connected'
+  | 'not_connected'
+  | 'testing'
+  | 'failed'
+  | 'configuration_required';
+
+export interface ProviderTestResult {
+  provider: ProviderId;
+  name: string;
+  optional: boolean;
+  status: ProviderStatusState;
+  ok: boolean;
+  code?: string;
+  message: string;
+  details?: string;
+  checkedAt?: number;
+}
+

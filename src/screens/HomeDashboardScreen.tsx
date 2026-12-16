@@ -95,8 +95,10 @@ export const HomeDashboardScreen: React.FC<HomeDashboardScreenProps> = ({
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-slate-600">Nara Mini V1</span>
-              <span className="text-slate-500 font-medium">External Endpoint</span>
+              <span className="text-slate-600">Nara Mini V1 (TTS)</span>
+              <span className={capabilities?.naraConfigured ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
+                {capabilities ? (capabilities.naraConfigured ? 'HTTPS Configured' : 'NOT CONNECTED') : 'Checking...'}
+              </span>
             </div>
             <div className="flex items-center justify-between gap-2">
               <span className="text-slate-600">FFmpeg + Noto Myanmar</span>

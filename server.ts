@@ -13,7 +13,14 @@ import {
   getGeminiConfigured,
   synthesizeVoiceover,
 } from './server/geminiService.ts';
+import {
+  callGroqChat,
+  getInitialProviderStatuses,
+  runProviderTest,
+  transcribeWithAssemblyAi,
+} from './server/providersService.ts';
 import { getRenderJob, startRenderJob } from './server/renderService.ts';
+import { validateExternalEndpointUrl } from './server/urlSecurity.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -75,11 +82,17 @@ async function checkCapabilities() {
   } catch {
     notoMyanmarAvailable = false;
   }
+  const rawNaraUrl = (process.env.NARA_MINI_URL || process.env.NARA_MINI_V1_URL || '').trim();
+  const naraUrlValid = rawNaraUrl
+    ? validateExternalEndpointUrl(rawNaraUrl, { requireHttps: true }).valid
+    : false;
+
   return {
     geminiConfigured: getGeminiConfigured(),
     ffmpegAvailable,
     notoMyanmarAvailable,
     naraBundled: false,
+    naraConfigured: naraUrlValid,
     freeTierModels: {
       analysis: 'gemini-4-hydrogen',
       script: 'gemini-4-hydrogen',
@@ -242,9 +255,9 @@ async function startServer() {
 
       const result = await synthesizeVoiceover({
         text: String(text),
-        engine: engine || 'gemini-tts',
+        engine: engine || 'nara-mini-v1',
         model: model || 'gemini-3.8-flash-tts',
-        voiceName: voiceName || 'Kore',
+        voiceName: voiceName || 'ko-banyar',
         style: style || 'natural',
         speed: Number(speed) || 1.0,
         naraEndpointUrl,
@@ -262,31 +275,73 @@ async function startServer() {
     }
   });
 
-  // Test optional external Nara Mini V1 endpoint
+  // Provider Connection Dashboard status & live tests
+  app.get('/api/providers/status', (req, res) => {
+    const naraUrl = typeof req.query.naraUrl === 'string' ? req.query.naraUrl : undefined;
+    res.json({ providers: getInitialProviderStatuses(naraUrl) });
+  });
+
+  app.post('/api/providers/test/:provider', async (req, res) => {
+    const provider = req.params.provider;
+    if (!['gemini', 'groq', 'assemblyai', 'nara', 'cloudflare'].includes(provider)) {
+      return res.status(400).json({ error: 'Unknown provider.' });
+    }
+    const naraUrl = typeof req.body?.naraUrl === 'string' ? req.body.naraUrl : undefined;
+    const result = await runProviderTest(
+      provider as 'gemini' | 'groq' | 'assemblyai' | 'nara' | 'cloudflare',
+      naraUrl
+    );
+    res.json(result);
+  });
+
+  app.post('/api/providers/groq/chat', async (req, res) => {
+    try {
+      const { prompt, systemPrompt, model } = req.body as {
+        prompt?: string;
+        systemPrompt?: string;
+        model?: string;
+      };
+      if (!prompt || !prompt.trim()) {
+        return res.status(400).json({ error: 'Prompt is required.' });
+      }
+      const data = await callGroqChat({ prompt, systemPrompt, model });
+      res.json(data);
+    } catch (err) {
+      const custom = err as Error & { statusCode?: number; code?: string };
+      res.status(custom.statusCode || 500).json({ error: custom.message, code: custom.code || 'GROQ_ERROR' });
+    }
+  });
+
+  app.post('/api/providers/assemblyai/transcribe', async (req, res) => {
+    try {
+      const { serverVideoId } = req.body as { serverVideoId?: string };
+      if (!serverVideoId) {
+        return res.status(400).json({ error: 'Missing serverVideoId for AssemblyAI transcription.' });
+      }
+      const videoPath = resolveVideoPath(serverVideoId);
+      if (!videoPath) {
+        return res.status(404).json({ error: 'Source video not found on server.' });
+      }
+      const result = await transcribeWithAssemblyAi({
+        filePath: videoPath,
+        isVideo: true,
+        workDir: WORK_DIR,
+      });
+      res.json(result);
+    } catch (err) {
+      const custom = err as Error & { statusCode?: number; code?: string };
+      res.status(custom.statusCode || 500).json({ error: custom.message, code: custom.code || 'ASSEMBLYAI_ERROR' });
+    }
+  });
+
+  // Test optional external Nara Mini V1 endpoint (with SSRF guard)
   app.post('/api/nara/test', async (req, res) => {
     const url = String(req.body?.url || '').trim();
-    if (!url) {
-      return res.status(400).json({ ok: false, error: 'Please enter a Nara Mini V1 endpoint URL.' });
+    const result = await runProviderTest('nara', url);
+    if (!result.ok) {
+      return res.json({ ok: false, error: result.message, code: result.code });
     }
-    try {
-      const parsed = new URL(url);
-      if (!['http:', 'https:'].includes(parsed.protocol)) {
-        return res.status(400).json({ ok: false, error: 'Only HTTP/HTTPS URLs are supported.' });
-      }
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 4000);
-      const ping = await fetch(url, { method: 'OPTIONS', signal: controller.signal }).catch(() => null);
-      clearTimeout(timer);
-      if (!ping) {
-        return res.json({
-          ok: false,
-          error: 'Endpoint is unreachable from the server. Check that your Nara Mini V1 service is running and publicly reachable.',
-        });
-      }
-      return res.json({ ok: true, status: ping.status });
-    } catch (err) {
-      return res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Invalid URL' });
-    }
+    return res.json({ ok: true, message: result.message });
   });
 
   // Start FFmpeg MP4 Render Job
