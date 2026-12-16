@@ -1,0 +1,6 @@
+{
+  "name": "NT Recap",
+  "description": "AI-powered Myanmar Movie Recap Studio — import movie videos, analyze scenes and characters, generate natural spoken Myanmar scripts, produce synced AI voiceovers and Noto Sans Myanmar subtitles, and render MP4 recaps.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,361 @@
+import 'dotenv/config';
+import { execFile } from 'child_process';
+import express from 'express';
+import fs from 'fs';
+import multer from 'multer';
+import path from 'path';
+import { createServer as createViteServer } from 'vite';
+import { promisify } from 'util';
+import {
+  analyzeMovieVideo,
+  formatGeminiError,
+  generateMyanmarRecapScript,
+  getGeminiConfigured,
+  synthesizeVoiceover,
+} from './server/geminiService.ts';
+import { getRenderJob, startRenderJob } from './server/renderService.ts';
+
+const execFileAsync = promisify(execFile);
+
+const PORT = 3000;
+const DATA_ROOT = path.resolve(process.cwd(), '.nt_recap_workspace');
+const VIDEOS_DIR = path.join(DATA_ROOT, 'videos');
+const AUDIO_DIR = path.join(DATA_ROOT, 'audio');
+const RENDERS_DIR = path.join(DATA_ROOT, 'renders');
+const WORK_DIR = path.join(DATA_ROOT, 'tmp');
+
+for (const dir of [DATA_ROOT, VIDEOS_DIR, AUDIO_DIR, RENDERS_DIR, WORK_DIR]) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+const uploadStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => cb(null, VIDEOS_DIR),
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname) || '.mp4';
+    const id = `vid_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    cb(null, `${id}${ext}`);
+  },
+});
+
+const uploadVideo = multer({
+  storage: uploadStorage,
+  limits: { fileSize: 500 * 1024 * 1024 }, // 500 MB max
+});
+
+const uploadAudio = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, AUDIO_DIR),
+    filename: (req, _file, cb) => {
+      const requestedId = String(req.body?.audioId || `vo_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '');
+      cb(null, `${requestedId}.wav`);
+    },
+  }),
+  limits: { fileSize: 50 * 1024 * 1024 },
+});
+
+function resolveVideoPath(serverVideoId: string): string | null {
+  const safeId = serverVideoId.replace(/[^a-zA-Z0-9._-]/g, '');
+  const files = fs.readdirSync(VIDEOS_DIR);
+  const found = files.find((f) => f === safeId || path.parse(f).name === safeId);
+  return found ? path.join(VIDEOS_DIR, found) : null;
+}
+
+async function checkCapabilities() {
+  let ffmpegAvailable = false;
+  let notoMyanmarAvailable = false;
+  try {
+    await execFileAsync('ffmpeg', ['-version']);
+    ffmpegAvailable = true;
+  } catch {
+    ffmpegAvailable = false;
+  }
+  try {
+    const { stdout } = await execFileAsync('fc-list', [':lang=my']);
+    notoMyanmarAvailable = stdout.includes('Noto Sans Myanmar');
+  } catch {
+    notoMyanmarAvailable = false;
+  }
+  return {
+    geminiConfigured: getGeminiConfigured(),
+    ffmpegAvailable,
+    notoMyanmarAvailable,
+    naraBundled: false,
+    freeTierModels: {
+      analysis: 'gemini-4-hydrogen',
+      script: 'gemini-4-hydrogen',
+      ttsStandard: 'gemini-3.8-flash-lite-tts',
+      ttsExpressive: 'gemini-3.8-flash-tts',
+    },
+  };
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '10mb' }));
+
+  // System capabilities
+  app.get('/api/capabilities', async (_req, res) => {
+    const caps = await checkCapabilities();
+    res.json(caps);
+  });
+
+  // Upload source video file for server-side analysis & FFmpeg rendering
+  app.post('/api/videos/upload', uploadVideo.single('video'), async (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({ error: 'No video file uploaded.' });
+      }
+      const serverVideoId = req.file.filename;
+      // Probe actual duration & resolution using ffprobe as authoritative backup
+      let probedDuration = 0;
+      let probedWidth = 0;
+      let probedHeight = 0;
+      try {
+        const { stdout } = await execFileAsync('ffprobe', [
+          '-v',
+          'error',
+          '-select_streams',
+          'v:0',
+          '-show_entries',
+          'stream=width,height:format=duration',
+          '-of',
+          'json',
+          req.file.path,
+        ]);
+        const info = JSON.parse(stdout);
+        probedDuration = parseFloat(info?.format?.duration || '0') || 0;
+        probedWidth = Number(info?.streams?.[0]?.width || 0);
+        probedHeight = Number(info?.streams?.[0]?.height || 0);
+      } catch {
+        // Client metadata remains usable if ffprobe fails
+      }
+
+      res.json({
+        serverVideoId,
+        fileSize: req.file.size,
+        mimeType: req.file.mimetype,
+        probedDuration,
+        probedWidth,
+        probedHeight,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Video upload failed.' });
+    }
+  });
+
+  // Check if video or audio still exists on server (for project resume)
+  app.get('/api/videos/:id/exists', (req, res) => {
+    const resolved = resolveVideoPath(req.params.id);
+    res.json({ exists: Boolean(resolved) });
+  });
+
+  app.post('/api/audio/rehydrate', uploadAudio.single('audio'), (req, res) => {
+    if (!req.file) {
+      return res.status(400).json({ error: 'No audio file uploaded.' });
+    }
+    const audioId = path.parse(req.file.filename).name;
+    res.json({ audioId, audioUrl: `/api/audio/${req.file.filename}` });
+  });
+
+  // Serve generated WAV audio clips
+  app.get('/api/audio/:filename', (req, res) => {
+    const safe = path.basename(req.params.filename);
+    const filePath = path.join(AUDIO_DIR, safe);
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'Audio clip not found.' });
+    }
+    res.sendFile(filePath);
+  });
+
+  // Serve rendered MP4 files (supports Range requests via sendFile + optional download)
+  app.get('/api/renders/:filename', (req, res) => {
+    const safe = path.basename(req.params.filename);
+    const filePath = path.join(RENDERS_DIR, safe);
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'Rendered MP4 file not found.' });
+    }
+    if (req.query.download === '1') {
+      return res.download(filePath, safe);
+    }
+    res.sendFile(filePath);
+  });
+
+  // AI Movie Understanding endpoint
+  app.post('/api/analyze', async (req, res) => {
+    try {
+      const { serverVideoId, mimeType, durationSec } = req.body as {
+        serverVideoId?: string;
+        mimeType?: string;
+        durationSec?: number;
+      };
+      if (!serverVideoId) {
+        return res.status(400).json({ error: 'Missing serverVideoId. Please import and prepare a video first.' });
+      }
+      const videoPath = resolveVideoPath(serverVideoId);
+      if (!videoPath) {
+        return res.status(404).json({ error: 'Video file not found on server. Please re-import the video.' });
+      }
+
+      const result = await analyzeMovieVideo({
+        videoPath,
+        mimeType: mimeType || 'video/mp4',
+        durationSec: Number(durationSec) || 30,
+        workDir: WORK_DIR,
+      });
+
+      res.json({ analysis: result });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
+    }
+  });
+
+  // Natural Myanmar Recap Script generation endpoint
+  app.post('/api/script/generate', async (req, res) => {
+    try {
+      const { storySummaryMm, characters, scenes, scriptStyle } = req.body;
+      if (!Array.isArray(scenes) || scenes.length === 0) {
+        return res.status(400).json({ error: 'Please select at least one analyzed scene.' });
+      }
+
+      const result = await generateMyanmarRecapScript({
+        storySummaryMm: storySummaryMm || '',
+        characters: Array.isArray(characters) ? characters : [],
+        scenes,
+        scriptStyle: scriptStyle || 'natural',
+      });
+
+      res.json(result);
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
+    }
+  });
+
+  // Voiceover TTS generation endpoint
+  app.post('/api/voiceover/generate', async (req, res) => {
+    try {
+      const { text, engine, model, voiceName, style, speed, naraEndpointUrl } = req.body;
+      if (!text || String(text).trim().length === 0) {
+        return res.status(400).json({ error: 'Narration text cannot be empty.' });
+      }
+
+      const result = await synthesizeVoiceover({
+        text: String(text),
+        engine: engine || 'gemini-tts',
+        model: model || 'gemini-3.8-flash-tts',
+        voiceName: voiceName || 'Kore',
+        style: style || 'natural',
+        speed: Number(speed) || 1.0,
+        naraEndpointUrl,
+        audioDir: AUDIO_DIR,
+      });
+
+      res.json(result);
+    } catch (err) {
+      const customErr = err as Error & { statusCode?: number; code?: string };
+      if (customErr.statusCode === 501) {
+        return res.status(501).json({ error: customErr.message, code: customErr.code });
+      }
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
+    }
+  });
+
+  // Test optional external Nara Mini V1 endpoint
+  app.post('/api/nara/test', async (req, res) => {
+    const url = String(req.body?.url || '').trim();
+    if (!url) {
+      return res.status(400).json({ ok: false, error: 'Please enter a Nara Mini V1 endpoint URL.' });
+    }
+    try {
+      const parsed = new URL(url);
+      if (!['http:', 'https:'].includes(parsed.protocol)) {
+        return res.status(400).json({ ok: false, error: 'Only HTTP/HTTPS URLs are supported.' });
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4000);
+      const ping = await fetch(url, { method: 'OPTIONS', signal: controller.signal }).catch(() => null);
+      clearTimeout(timer);
+      if (!ping) {
+        return res.json({
+          ok: false,
+          error: 'Endpoint is unreachable from the server. Check that your Nara Mini V1 service is running and publicly reachable.',
+        });
+      }
+      return res.json({ ok: true, status: ping.status });
+    } catch (err) {
+      return res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Invalid URL' });
+    }
+  });
+
+  // Start FFmpeg MP4 Render Job
+  app.post('/api/render/start', (req, res) => {
+    try {
+      const {
+        serverVideoId,
+        segments,
+        subtitles,
+        subtitleStyle,
+        renderSettings,
+        voiceVolume,
+      } = req.body;
+
+      if (!serverVideoId) {
+        return res.status(400).json({ error: 'Missing source video ID.' });
+      }
+      const videoPath = resolveVideoPath(serverVideoId);
+      if (!videoPath) {
+        return res.status(404).json({
+          error: 'Source video is missing from server workspace. Please re-import or re-sync your local video.',
+        });
+      }
+
+      const job = startRenderJob({
+        videoPath,
+        segments: Array.isArray(segments) ? segments : [],
+        subtitles: Array.isArray(subtitles) ? subtitles : [],
+        subtitleStyle,
+        renderSettings,
+        voiceVolume: Number(voiceVolume ?? 100),
+        audioDir: AUDIO_DIR,
+        rendersDir: RENDERS_DIR,
+        workDir: WORK_DIR,
+      });
+
+      res.json(job);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to start render.' });
+    }
+  });
+
+  // Poll Render Job status
+  app.get('/api/render/status/:jobId', (req, res) => {
+    const job = getRenderJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Render job not found.' });
+    }
+    res.json(job);
+  });
+
+  // Vite dev middleware or static production build
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`NT Recap Studio server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();
