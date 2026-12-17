@@ -110,10 +110,16 @@ export interface RecapSegment {
   sourceEnd: number;
   keep: boolean;
   narrationMm: string;
+  originalDialogue?: string;
+  speakerId?: string;
+  uncertainSpeaker?: boolean;
   emotionStyle: string;
   audioId?: string;
   audioUrl?: string;
   measuredAudioDurationSec?: number;
+  appliedSpeed?: number;
+  timingStatus?: 'fit' | 'adjusted' | 'overflow';
+  timingWarning?: string;
   timelineStart?: number;
   timelineEnd?: number;
   syncMode: SyncMode;

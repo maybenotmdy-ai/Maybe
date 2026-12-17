@@ -119,7 +119,7 @@ function classifyHttpFailure(status: number, bodyText: string, stage: string): N
   if (status === 401 || status === 403) {
     return new NaraApiError(
       'AUTH_ERROR',
-      `Hugging Face authentication failed (${status}) during ${stage}. Please verify HF_TOKEN in Settings > Secrets.`,
+      `Hugging Face Authentication Error (${status}): HF_TOKEN မမှန်ကန်ခြင်း သို့မဟုတ် ခွင့်ပြုချက်မရှိပါ (${stage})။ Settings > Secrets ထဲရှိ HF_TOKEN ကို စစ်ဆေးပါ။`,
       status
     );
   }
@@ -134,7 +134,7 @@ function classifyHttpFailure(status: number, bodyText: string, stage: string): N
   ) {
     return new NaraApiError(
       'SPACE_SLEEPING',
-      `Nara Mini V1 Hugging Face Space is currently sleeping or starting up (${status}). Wait 20–60 seconds and try again.`,
+      `Space Sleeping / Unavailable (${status}): Nara Mini V1 Hugging Face Space ခေတ္တအိပ်နေခြင်း သို့မဟုတ် စတင်နေခြင်းဖြစ်ပါသည်။ စက္ကန့် ၂၀–၆၀ ခန့်စောင့်ပြီး ပြန်စမ်းပါ။`,
       503
     );
   }
@@ -142,7 +142,7 @@ function classifyHttpFailure(status: number, bodyText: string, stage: string): N
   if (status === 429 || lower.includes('queue')) {
     return new NaraApiError(
       'QUEUE_ERROR',
-      `Nara Mini V1 queue limit reached (${status}) during ${stage}. Please retry shortly.`,
+      `Gradio Queue Error (${status}): Nara Mini V1 Queue ပြည့်နေပါသည် (${stage})။ ခဏစောင့်ပြီး ပြန်လည်ကြိုးစားပါ။`,
       429
     );
   }
@@ -150,14 +150,14 @@ function classifyHttpFailure(status: number, bodyText: string, stage: string): N
   if (status === 504) {
     return new NaraApiError(
       'TIMEOUT_ERROR',
-      `Nara Mini V1 timed out (${status}) during ${stage}.`,
+      `TTS Generation Timeout (${status}): Nara Mini V1 အသံထုတ်လုပ်ချိန် ကြာမြင့်သွားပါသည် (${stage})။`,
       504
     );
   }
 
   return new NaraApiError(
     'QUEUE_ERROR',
-    `Nara Mini V1 returned HTTP ${status} during ${stage}: ${bodyText.slice(0, 180)}`,
+    `Gradio Queue / TTS Error (${status}) during ${stage}: ${bodyText.slice(0, 160)}`,
     502
   );
 }
@@ -199,13 +199,13 @@ export async function inspectNaraGradioSchema(
     if (isAbortTimeoutError(err)) {
       throw new NaraApiError(
         'TIMEOUT_ERROR',
-        'Timed out while inspecting Nara Mini V1 /gradio_api/info schema.',
+        'TTS Timeout: Nara Mini V1 /gradio_api/info Schema စစ်ဆေးချိန် ကျော်လွန်သွားပါသည်။',
         504
       );
     }
     throw new NaraApiError(
       'SPACE_SLEEPING',
-      `Unable to reach Nara Mini V1 Space (${err instanceof Error ? err.message : 'Network error'}).`,
+      `Space Unavailable: Nara Mini V1 Space သို့ ချိတ်ဆက်၍မရပါ (${err instanceof Error ? err.message : 'Network error'})။`,
       503
     );
   }

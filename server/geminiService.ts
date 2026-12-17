@@ -3,7 +3,7 @@ import { execFile } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
-import { synthesizeWithNaraGradio } from './naraService.ts';
+import { NaraApiError, synthesizeWithNaraGradio } from './naraService.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -88,39 +88,45 @@ async function prepareAnalysisProxy(videoPath: string, workDir: string): Promise
 
 type InteractionCreateParams = Parameters<typeof ai.interactions.create>[0];
 
-async function createInteractionWithFreeTierFallback(params: {
+let hydrogenCooldownUntil = 0;
+
+export async function createInteractionWithFreeTierFallback(params: {
   input: InteractionCreateParams['input'];
   response_format?: InteractionCreateParams['response_format'];
   system_instruction?: string;
 }) {
-  try {
-    return await ai.interactions.create({
-      model: 'gemini-4-hydrogen',
-      input: params.input,
-      ...(params.system_instruction ? { system_instruction: params.system_instruction } : {}),
-      ...(params.response_format ? { response_format: params.response_format } : {}),
-      store: false,
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    const isQuotaOrRateLimit =
-      msg.includes('429') ||
-      msg.includes('RESOURCE_EXHAUSTED') ||
-      msg.toLowerCase().includes('rate limit') ||
-      msg.toLowerCase().includes('quota');
-    if (!isQuotaOrRateLimit) {
-      throw err;
-    }
+  if (Date.now() >= hydrogenCooldownUntil) {
+    try {
+      return await ai.interactions.create({
+        model: 'gemini-4-hydrogen',
+        input: params.input,
+        ...(params.system_instruction ? { system_instruction: params.system_instruction } : {}),
+        ...(params.response_format ? { response_format: params.response_format } : {}),
+        store: false,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isQuotaOrRateLimit =
+        msg.includes('429') ||
+        msg.includes('RESOURCE_EXHAUSTED') ||
+        msg.toLowerCase().includes('rate limit') ||
+        msg.toLowerCase().includes('quota');
+      if (!isQuotaOrRateLimit) {
+        throw err;
+      }
 
-    console.warn('gemini-4-hydrogen rate/quota limit reached; falling back to gemini-3.5-flash-lite.');
-    return await ai.interactions.create({
-      model: 'gemini-3.5-flash-lite',
-      input: params.input,
-      ...(params.system_instruction ? { system_instruction: params.system_instruction } : {}),
-      ...(params.response_format ? { response_format: params.response_format } : {}),
-      store: false,
-    });
+      hydrogenCooldownUntil = Date.now() + 10 * 60 * 1000;
+      console.warn('gemini-4-hydrogen rate/quota limit reached; falling back to gemini-3.5-flash-lite.');
+    }
   }
+
+  return await ai.interactions.create({
+    model: 'gemini-3.5-flash-lite',
+    input: params.input,
+    ...(params.system_instruction ? { system_instruction: params.system_instruction } : {}),
+    ...(params.response_format ? { response_format: params.response_format } : {}),
+    store: false,
+  });
 }
 
 export async function analyzeMovieVideo(params: {
@@ -388,6 +394,8 @@ export async function measureWavDurationSec(filePath: string): Promise<number> {
   return 0;
 }
 
+export type VoiceTimingStatus = 'fit' | 'adjusted' | 'overflow';
+
 export async function synthesizeVoiceover(params: {
   text: string;
   engine: 'gemini-tts' | 'nara-mini-v1';
@@ -395,6 +403,8 @@ export async function synthesizeVoiceover(params: {
   voiceName: string;
   style: 'natural' | 'suspense' | 'calm' | 'energetic';
   speed: number;
+  targetDurationSec?: number;
+  autoFitTiming?: boolean;
   naraEndpointUrl?: string;
   audioDir: string;
 }) {
@@ -402,7 +412,7 @@ export async function synthesizeVoiceover(params: {
   const rawWavPath = path.join(params.audioDir, `${audioId}_raw.wav`);
   const finalWavPath = path.join(params.audioDir, `${audioId}.wav`);
 
-  const clampedSpeed = Math.max(0.65, Math.min(1.5, params.speed || 1.0));
+  const baseSpeed = Math.max(0.75, Math.min(params.autoFitTiming ? 1.25 : 1.35, params.speed || 1.0));
   let wavBuffer: Buffer;
 
   if (params.engine === 'nara-mini-v1') {
@@ -413,6 +423,17 @@ export async function synthesizeVoiceover(params: {
       endpointOverride: params.naraEndpointUrl,
     });
     wavBuffer = result.audioBuffer;
+    if (
+      wavBuffer.byteLength < 44 ||
+      wavBuffer.toString('ascii', 0, 4) !== 'RIFF' ||
+      wavBuffer.toString('ascii', 8, 12) !== 'WAVE'
+    ) {
+      throw new NaraApiError(
+        'AUDIO_GENERATION_ERROR',
+        'Invalid Audio Output: Nara Mini V1 မှ ပြန်လာသော Audio ဖိုင်သည် မှန်ကန်သော WAV Format မဟုတ်ပါ။',
+        502
+      );
+    }
   } else {
     if (!getGeminiConfigured()) {
       throw new Error('PERMISSION_DENIED: GEMINI_API_KEY is not configured in environment.');
@@ -453,34 +474,98 @@ export async function synthesizeVoiceover(params: {
 
     const audio = interaction.output_audio;
     if (!audio?.data) {
-      throw new Error('TTS engine did not return audio data.');
+      throw new NaraApiError(
+        'AUDIO_GENERATION_ERROR',
+        'Invalid Audio Output: Gemini TTS engine မှ အသံဒေတာ ပြန်မပို့ပါ။',
+        502
+      );
     }
 
     wavBuffer = Buffer.from(audio.data, 'base64');
   }
 
-  // Apply pitch-preserving FFmpeg atempo if speed !== 1.0
-  if (Math.abs(clampedSpeed - 1.0) > 0.02) {
+  try {
     fs.writeFileSync(rawWavPath, wavBuffer);
-    await execFileAsync('ffmpeg', [
-      '-y',
-      '-i',
-      rawWavPath,
-      '-filter:a',
-      `atempo=${clampedSpeed.toFixed(2)}`,
-      finalWavPath,
-    ]);
-    if (fs.existsSync(rawWavPath)) fs.unlinkSync(rawWavPath);
-  } else {
-    fs.writeFileSync(finalWavPath, wavBuffer);
+    const rawDurationSec = await measureWavDurationSec(rawWavPath);
+    if (!rawDurationSec || rawDurationSec <= 0) {
+      throw new NaraApiError(
+        'AUDIO_GENERATION_ERROR',
+        'Invalid Audio Output: ထုတ်လုပ်လိုက်သော Audio ဖိုင်တွင် အသံကြာချိန် မတွေ့ရှိပါ (Corrupted or empty WAV)။',
+        502
+      );
+    }
+
+    const targetDuration =
+      typeof params.targetDurationSec === 'number' && params.targetDurationSec > 0
+        ? Number(params.targetDurationSec.toFixed(3))
+        : undefined;
+
+    let appliedSpeed = baseSpeed;
+    if (params.autoFitTiming && targetDuration) {
+      const estimatedAtUserSpeed = rawDurationSec / baseSpeed;
+      if (estimatedAtUserSpeed > targetDuration + 0.15) {
+        const neededSpeed = rawDurationSec / targetDuration;
+        // Clamp strictly to 1.25x max so Burmese speech remains natural and intelligible
+        appliedSpeed = Math.min(1.25, Math.max(baseSpeed, neededSpeed));
+      }
+    }
+    appliedSpeed = Number(Math.max(0.75, Math.min(1.35, appliedSpeed)).toFixed(2));
+
+    // Apply pitch-preserving FFmpeg atempo if appliedSpeed !== 1.0
+    if (Math.abs(appliedSpeed - 1.0) > 0.02) {
+      await execFileAsync('ffmpeg', [
+        '-y',
+        '-i',
+        rawWavPath,
+        '-filter:a',
+        `atempo=${appliedSpeed.toFixed(2)}`,
+        finalWavPath,
+      ]);
+      if (fs.existsSync(rawWavPath)) fs.unlinkSync(rawWavPath);
+    } else {
+      fs.renameSync(rawWavPath, finalWavPath);
+    }
+
+    const measuredDurationSec = await measureWavDurationSec(finalWavPath);
+    if (!measuredDurationSec || measuredDurationSec <= 0) {
+      throw new NaraApiError(
+        'AUDIO_GENERATION_ERROR',
+        'Invalid Audio Output: Speed ချိန်ညှိပြီးနောက် Audio ဖိုင် ပျက်စီးသွားပါသည်။',
+        502
+      );
+    }
+
+    let timingStatus: VoiceTimingStatus | undefined;
+    let timingWarning: string | undefined;
+
+    if (targetDuration) {
+      const delta = Number((measuredDurationSec - targetDuration).toFixed(2));
+      if (measuredDurationSec <= targetDuration + 0.15) {
+        timingStatus = appliedSpeed > baseSpeed + 0.02 ? 'adjusted' : 'fit';
+      } else if (appliedSpeed > baseSpeed + 0.02 && measuredDurationSec <= targetDuration + 0.35) {
+        timingStatus = 'adjusted';
+      } else {
+        timingStatus = 'overflow';
+        timingWarning = `Timing / Sync Warning: မြန်မာအသံကြာချိန် (${measuredDurationSec.toFixed(2)}s) သည် မူရင်း Dialogue အချိန် (${targetDuration.toFixed(2)}s) ထက် ${delta.toFixed(2)}s ပိုရှည်နေပါသည် (သဘာဝအသံမပျက်စေရန် Max 1.25x ဖြင့်သာ ချိန်ညှိထားပြီး Timeline တွင် Overlap မဖြစ်အောင် အလိုအလျောက် နေရာချပေးပါမည်)။`;
+      }
+    }
+
+    return {
+      audioId,
+      audioPath: finalWavPath,
+      audioUrl: `/api/audio/${audioId}.wav`,
+      measuredDurationSec,
+      appliedSpeed,
+      timingStatus,
+      timingWarning,
+    };
+  } finally {
+    if (fs.existsSync(rawWavPath)) {
+      try {
+        fs.unlinkSync(rawWavPath);
+      } catch {
+        // ignore temp cleanup failure
+      }
+    }
   }
-
-  const measuredDurationSec = await measureWavDurationSec(finalWavPath);
-
-  return {
-    audioId,
-    audioPath: finalWavPath,
-    audioUrl: `/api/audio/${audioId}.wav`,
-    measuredDurationSec,
-  };
 }

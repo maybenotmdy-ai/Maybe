@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowRight, Loader2, Sparkles, ToggleLeft, ToggleRight } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Languages, Loader2, Sparkles, ToggleLeft, ToggleRight } from 'lucide-react';
 import type { RecapProject, RecapSegment } from '../types.ts';
 import { formatTime, generateSubtitlesFromSegments, recalculateTimeline } from '../utils/timelineSync.ts';
 
@@ -28,7 +28,94 @@ export const RecapScriptScreen: React.FC<RecapScriptScreenProps> = ({
   onGoToAnalyze,
 }) => {
   const [generating, setGenerating] = useState(false);
+  const [translatingDialogue, setTranslatingDialogue] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const hasTranscript = Boolean(project.analysis?.transcript && project.analysis.transcript.length > 0);
+
+  async function translateDialogueOnly() {
+    if (!project.analysis?.transcript?.length) {
+      setError('Dialogue-Only ဘာသာပြန်ရန် Video Analysis မှ AssemblyAI Transcript မရှိသေးပါ။');
+      return;
+    }
+
+    setError(null);
+    setTranslatingDialogue(true);
+
+    try {
+      const res = await fetch('/api/dialogue/translate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          utterances: project.analysis.transcript,
+          storySummaryMm: project.analysis.storySummaryMm,
+          characters: project.analysis.characters,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Dialogue-Only translation failed.');
+      }
+
+      const dialogues = Array.isArray(data.dialogues) ? data.dialogues : [];
+      if (dialogues.length === 0) {
+        throw new Error('ဘာသာပြန်နိုင်သော Character Dialogue မတွေ့ရှိပါ။');
+      }
+
+      const analyzedScenes = project.analysis.scenes || [];
+      const rawSegments: RecapSegment[] = dialogues.map(
+        (
+          d: {
+            id: string;
+            speakerId: string;
+            uncertainSpeaker: boolean;
+            startSec: number;
+            endSec: number;
+            originalDialogue: string;
+            translationMm: string;
+            emotion: string;
+          },
+          idx: number
+        ) => {
+          const matchingScene = analyzedScenes.find(
+            (sc) => sc.endTime >= d.startSec && sc.startTime <= d.endSec
+          );
+          return {
+            id: `seg_${d.id || idx + 1}`,
+            sceneId: matchingScene?.id || d.id || `dlg_${idx + 1}`,
+            index: idx + 1,
+            sourceStart: Number(d.startSec) || 0,
+            sourceEnd: Math.max((Number(d.startSec) || 0) + 0.5, Number(d.endSec) || 0.8),
+            keep: true,
+            narrationMm: String(d.translationMm || '').trim(),
+            originalDialogue: String(d.originalDialogue || '').trim(),
+            speakerId: String(d.speakerId || 'unknown'),
+            uncertainSpeaker: Boolean(d.uncertainSpeaker),
+            emotionStyle: String(d.emotion || 'natural'),
+            syncMode: 'fit-video',
+          };
+        }
+      );
+
+      const synced = recalculateTimeline(rawSegments);
+      const subtitles = generateSubtitlesFromSegments(synced);
+
+      onUpdateProject(
+        {
+          ...project,
+          segments: synced,
+          subtitles,
+          status: 'scripted',
+          updatedAt: Date.now(),
+        },
+        'script'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Dialogue translation failed.');
+    } finally {
+      setTranslatingDialogue(false);
+    }
+  }
 
   async function generateScript(styleOverride?: RecapProject['scriptStyle']) {
     if (!project.analysis) return;
@@ -76,6 +163,7 @@ export const RecapScriptScreen: React.FC<RecapScriptScreenProps> = ({
           sourceEnd: scene.endTime,
           keep: true,
           narrationMm: gen?.narrationMm || scene.visualSummary,
+          originalDialogue: scene.originalDialogue || undefined,
           emotionStyle: gen?.emotionStyle || scene.emotion,
           syncMode: 'fit-video',
         };
@@ -152,22 +240,38 @@ export const RecapScriptScreen: React.FC<RecapScriptScreenProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
           <h1 className="text-xl sm:text-2xl font-bold text-slate-900">
-            Natural Myanmar Recap Script
+            Myanmar Recap & Dialogue Script
           </h1>
           <p className="text-sm text-slate-600 myanmar-text mt-1">
-            စာအုပ်ဆန်မှုမရှိဘဲ သဘာဝကျသော နေ့စဉ်သုံး မြန်မာစကားပြော Recap Script ကို ဖန်တီးတည်းဖြတ်ပါ။
+            Storytelling Recap Script ထုတ်ယူနိုင်သလို မူရင်းဇာတ်ကောင် Dialogue များကိုသာ သဘာဝကျကျ မြန်မာစကားပြော ဘာသာပြန်နိုင်ပါသည်။
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          {hasTranscript && (
+            <button
+              type="button"
+              disabled={translatingDialogue || generating}
+              onClick={() => void translateDialogueOnly()}
+              className="inline-flex items-center gap-2 px-4 py-3 min-h-[44px] rounded-xl bg-blue-50 hover:bg-blue-100 border border-blue-200 disabled:opacity-60 text-blue-800 text-sm font-semibold transition-colors cursor-pointer"
+            >
+              {translatingDialogue ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Languages className="w-4 h-4" />
+              )}
+              <span>Dialogue-Only ဘာသာပြန်ရန်</span>
+            </button>
+          )}
+
           <button
             type="button"
-            disabled={generating}
+            disabled={generating || translatingDialogue}
             onClick={() => void generateScript()}
             className="inline-flex items-center gap-2 px-5 py-3 min-h-[44px] rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer"
           >
             {generating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-            <span>{project.segments.length > 0 ? 'Script အသစ်ပြန်ထုတ်ရန်' : 'Myanmar Script ဖန်တီးရန်'}</span>
+            <span>{project.segments.length > 0 ? 'Recap Script ပြန်ထုတ်ရန်' : 'Myanmar Script ဖန်တီးရန်'}</span>
           </button>
 
           {activeSegments.length > 0 && (
@@ -216,22 +320,34 @@ export const RecapScriptScreen: React.FC<RecapScriptScreenProps> = ({
         </div>
       )}
 
-      {project.segments.length === 0 && !generating ? (
+      {project.segments.length === 0 && !generating && !translatingDialogue ? (
         <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-3">
           <p className="text-sm font-semibold text-slate-900 myanmar-text">
-            Recap Script ထုတ်ယူရန် အဆင်သင့်ဖြစ်ပါပြီ
+            Script သို့မဟုတ် Dialogue-Only ဘာသာပြန်ရန် အဆင်သင့်ဖြစ်ပါပြီ
           </p>
           <p className="text-xs text-slate-500 myanmar-text max-w-lg mx-auto">
-            Speaker A/B Label များမပါဝင်ဘဲ မူရင်းဇာတ်လမ်းအတိုင်း သဘာဝကျသည့် မြန်မာ Unicode စကားပြော Script ကို Scene တစ်ခုချင်းစီအတွက် ဖန်တီးပေးပါမည်။
+            Speaker A/B Label များမပါဝင်ဘဲ မူရင်းဇာတ်လမ်းအတိုင်း သဘာဝကျသည့် မြန်မာ Unicode စကားပြော Script ကို ဖန်တီးနိုင်ပါသည်။
           </p>
-          <button
-            type="button"
-            onClick={() => void generateScript()}
-            className="inline-flex items-center gap-2 px-5 py-3 min-h-[44px] rounded-xl bg-blue-600 text-white text-sm font-semibold cursor-pointer"
-          >
-            <Sparkles className="w-4 h-4" />
-            <span>Myanmar Script ဖန်တီးရန်</span>
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+            {hasTranscript && (
+              <button
+                type="button"
+                onClick={() => void translateDialogueOnly()}
+                className="inline-flex items-center gap-2 px-5 py-3 min-h-[44px] rounded-xl bg-blue-50 border border-blue-200 text-blue-800 text-sm font-semibold cursor-pointer"
+              >
+                <Languages className="w-4 h-4" />
+                <span>Dialogue-Only ဘာသာပြန်ရန်</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void generateScript()}
+              className="inline-flex items-center gap-2 px-5 py-3 min-h-[44px] rounded-xl bg-blue-600 text-white text-sm font-semibold cursor-pointer"
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>Myanmar Script ဖန်တီးရန်</span>
+            </button>
+          </div>
         </div>
       ) : (
         <div className="space-y-3">
@@ -245,8 +361,10 @@ export const RecapScriptScreen: React.FC<RecapScriptScreenProps> = ({
                 }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs text-slate-500 tabular-nums">
-                    <span className="font-semibold text-slate-900">Scene {seg.index}</span>
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 tabular-nums">
+                    <span className="font-semibold text-slate-900">
+                      {seg.originalDialogue ? `Dialogue ${seg.index}` : `Scene ${seg.index}`}
+                    </span>
                     <span aria-hidden="true">·</span>
                     <span className="font-mono text-blue-700">
                       {formatTime(seg.sourceStart, true)} – {formatTime(seg.sourceEnd, true)}
@@ -255,6 +373,15 @@ export const RecapScriptScreen: React.FC<RecapScriptScreenProps> = ({
                     <span>{clipDur.toFixed(1)}s clip</span>
                     <span aria-hidden="true">·</span>
                     <span>{seg.emotionStyle}</span>
+                    {seg.uncertainSpeaker && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="inline-flex items-center gap-1 text-amber-700 font-medium myanmar-text">
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                          <span>Speaker မသေချာပါ (စစ်ဆေးပါ)</span>
+                        </span>
+                      </>
+                    )}
                   </div>
 
                   <button
@@ -276,12 +403,30 @@ export const RecapScriptScreen: React.FC<RecapScriptScreenProps> = ({
                   </button>
                 </div>
 
-                <textarea
-                  value={seg.narrationMm}
-                  onChange={(e) => updateSegmentText(seg.id, e.target.value)}
-                  rows={3}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-blue-500 focus:outline-none text-sm sm:text-base text-slate-900 myanmar-text leading-relaxed"
-                />
+                {seg.originalDialogue && (
+                  <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200/80 space-y-1">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                      Original Dialogue
+                    </p>
+                    <p className="text-xs sm:text-sm text-slate-700 leading-relaxed">
+                      {seg.originalDialogue}
+                    </p>
+                  </div>
+                )}
+
+                <div className="space-y-1">
+                  {seg.originalDialogue && (
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-blue-600">
+                      Myanmar Translated Dialogue (Editable)
+                    </p>
+                  )}
+                  <textarea
+                    value={seg.narrationMm}
+                    onChange={(e) => updateSegmentText(seg.id, e.target.value)}
+                    rows={3}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-blue-500 focus:outline-none text-sm sm:text-base text-slate-900 myanmar-text leading-relaxed"
+                  />
+                </div>
               </div>
             );
           })}

@@ -61,6 +61,8 @@ export const VoiceoverStudioScreen: React.FC<VoiceoverStudioScreenProps> = ({
   const [generatingAll, setGeneratingAll] = useState(false);
   const [generatingSegId, setGeneratingSegId] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [autoFitTiming, setAutoFitTiming] = useState(true);
+  const [differentiateSpeakers, setDifferentiateSpeakers] = useState(true);
   const [progressInfo, setProgressInfo] = useState({ done: 0, total: 0 });
   const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -86,6 +88,34 @@ export const VoiceoverStudioScreen: React.FC<VoiceoverStudioScreenProps> = ({
     capabilities?.naraConfigured ||
       (appSettings.naraEndpointUrl && appSettings.naraEndpointUrl.trim().startsWith('https://'))
   );
+
+  function resolveVoiceForSegment(seg: RecapSegment): string {
+    if (!differentiateSpeakers || !seg.speakerId || seg.speakerId === 'unknown') {
+      return vs.voiceName;
+    }
+
+    const distinctSpeakers: string[] = [];
+    for (const s of project.segments) {
+      if (s.keep && s.speakerId && s.speakerId !== 'unknown' && !distinctSpeakers.includes(s.speakerId)) {
+        distinctSpeakers.push(s.speakerId);
+      }
+    }
+
+    if (distinctSpeakers.length <= 1) {
+      return vs.voiceName;
+    }
+
+    const activePool = (vs.engine === 'nara-mini-v1' ? dynamicNaraVoices : GEMINI_VOICE_OPTIONS).map(
+      (v) => v.voiceName
+    );
+    const orderedPool = [
+      vs.voiceName,
+      ...activePool.filter((name) => name !== vs.voiceName),
+    ];
+    const speakerPos = distinctSpeakers.indexOf(seg.speakerId);
+    if (speakerPos <= 0) return vs.voiceName;
+    return orderedPool[speakerPos % orderedPool.length] || vs.voiceName;
+  }
 
   function updateVoiceSettings(patch: Partial<VoiceSettings>) {
     onUpdateProject({
@@ -149,6 +179,9 @@ export const VoiceoverStudioScreen: React.FC<VoiceoverStudioScreenProps> = ({
   }
 
   async function synthesizeSingleSegment(seg: RecapSegment): Promise<RecapSegment> {
+    const targetDurationSec = Number(Math.max(0.5, seg.sourceEnd - seg.sourceStart).toFixed(2));
+    const voiceForSeg = resolveVoiceForSegment(seg);
+
     const res = await fetch('/api/voiceover/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -156,9 +189,11 @@ export const VoiceoverStudioScreen: React.FC<VoiceoverStudioScreenProps> = ({
         text: seg.narrationMm,
         engine: vs.engine,
         model: vs.model,
-        voiceName: vs.voiceName,
+        voiceName: voiceForSeg,
         style: vs.style,
         speed: vs.speed,
+        targetDurationSec,
+        autoFitTiming,
         naraEndpointUrl: appSettings.naraEndpointUrl,
       }),
     });
@@ -182,6 +217,9 @@ export const VoiceoverStudioScreen: React.FC<VoiceoverStudioScreenProps> = ({
       audioId: data.audioId,
       audioUrl: data.audioUrl,
       measuredAudioDurationSec,
+      appliedSpeed: typeof data.appliedSpeed === 'number' ? data.appliedSpeed : vs.speed,
+      timingStatus: data.timingStatus,
+      timingWarning: data.timingWarning,
     };
   }
 
@@ -220,14 +258,12 @@ export const VoiceoverStudioScreen: React.FC<VoiceoverStudioScreenProps> = ({
     setProgressInfo({ done: 0, total: targets.length });
 
     let workingSegments = [...project.segments];
-    let totalChars = 0;
 
     try {
       for (let i = 0; i < targets.length; i++) {
         const target = targets[i];
         setGeneratingSegId(target.id);
         const updatedSeg = await synthesizeSingleSegment(target);
-        totalChars += target.narrationMm.length;
         workingSegments = recalculateTimeline(
           workingSegments.map((s) => (s.id === target.id ? updatedSeg : s))
         );
@@ -522,6 +558,43 @@ export const VoiceoverStudioScreen: React.FC<VoiceoverStudioScreenProps> = ({
                 ))}
               </div>
             </div>
+            <div className="pt-2 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setAutoFitTiming((prev) => !prev)}
+                className={`text-left px-3.5 py-2.5 rounded-xl border text-xs transition-colors cursor-pointer ${
+                  autoFitTiming
+                    ? 'bg-blue-50 border-blue-400 text-blue-950'
+                    : 'bg-slate-50 border-slate-200 text-slate-600'
+                }`}
+              >
+                <div className="flex items-center justify-between font-semibold">
+                  <span>Auto-Fit Dialogue Timing</span>
+                  <span>{autoFitTiming ? 'ON' : 'OFF'}</span>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  မူရင်းအချိန်နှင့်ကိုက်ညီအောင် Max 1.25x အထိ သဘာဝကျကျ ချိန်ညှိပေးမည်
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setDifferentiateSpeakers((prev) => !prev)}
+                className={`text-left px-3.5 py-2.5 rounded-xl border text-xs transition-colors cursor-pointer ${
+                  differentiateSpeakers
+                    ? 'bg-blue-50 border-blue-400 text-blue-950'
+                    : 'bg-slate-50 border-slate-200 text-slate-600'
+                }`}
+              >
+                <div className="flex items-center justify-between font-semibold">
+                  <span>Character Voice Mix</span>
+                  <span>{differentiateSpeakers ? 'ON' : 'OFF'}</span>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  ဇာတ်ကောင်မတူလျှင် Nara / Neural အသံ ခွဲခြားထုတ်ပေးမည်
+                </p>
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -558,20 +631,46 @@ export const VoiceoverStudioScreen: React.FC<VoiceoverStudioScreenProps> = ({
                 : clipDur;
             const isBusy = generatingSegId === seg.id;
             const isPlaying = playingAudioId === seg.id;
+            const timingLabel =
+              seg.timingStatus === 'fit'
+                ? 'Fit'
+                : seg.timingStatus === 'adjusted'
+                  ? `Speed ${(seg.appliedSpeed || vs.speed).toFixed(2)}x`
+                  : seg.timingStatus === 'overflow'
+                    ? 'Overflow'
+                    : null;
 
             return (
               <div key={seg.id} className="p-4 sm:p-5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 tabular-nums">
-                    <span className="font-semibold text-slate-900">Scene {seg.index}</span>
+                    <span className="font-semibold text-slate-900">
+                      {seg.originalDialogue ? `Dialogue ${seg.index}` : `Scene ${seg.index}`}
+                    </span>
                     <span aria-hidden="true">·</span>
-                    <span>Clip: {clipDur.toFixed(2)}s</span>
+                    <span>Original: {clipDur.toFixed(2)}s</span>
                     {audioDur > 0 && (
                       <>
                         <span aria-hidden="true">·</span>
                         <span className="text-emerald-700 font-semibold">
-                          Measured Audio: {audioDur.toFixed(2)}s
+                          Voiceover: {audioDur.toFixed(2)}s
                         </span>
+                        {timingLabel && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              className={`font-semibold ${
+                                seg.timingStatus === 'overflow'
+                                  ? 'text-amber-700'
+                                  : seg.timingStatus === 'adjusted'
+                                    ? 'text-blue-700'
+                                    : 'text-emerald-700'
+                              }`}
+                            >
+                              {timingLabel}
+                            </span>
+                          </>
+                        )}
                         <span aria-hidden="true">·</span>
                         <span className="font-mono text-blue-700">
                           Timeline: {formatTime(seg.timelineStart || 0, true)} –{' '}
@@ -613,7 +712,19 @@ export const VoiceoverStudioScreen: React.FC<VoiceoverStudioScreenProps> = ({
                   </div>
                 </div>
 
+                {seg.originalDialogue && (
+                  <p className="text-xs text-slate-500 leading-relaxed">
+                    {seg.originalDialogue}
+                  </p>
+                )}
+
                 <p className="text-sm text-slate-800 myanmar-text">{seg.narrationMm}</p>
+
+                {seg.timingWarning && (
+                  <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 myanmar-text">
+                    {seg.timingWarning}
+                  </p>
+                )}
               </div>
             );
           })}

@@ -20,6 +20,8 @@ import {
 } from './server/providersService.ts';
 import { getRenderJob, startRenderJob } from './server/renderService.ts';
 import { inspectNaraGradioSchema, isHfTokenConfigured, NaraApiError } from './server/naraService.ts';
+import { translateDialogueUtterances } from './server/dialogueTranslationService.ts';
+import type { TranscriptUtterance } from './src/types.ts';
 import {
   ALLOWED_VIDEO_EXTENSIONS,
   cancelPipelineJob,
@@ -332,12 +334,57 @@ async function startServer() {
     }
   });
 
+  // Step 4: Dialogue-Only Natural Myanmar Translation endpoint (Groq AI)
+  app.post('/api/dialogue/translate', async (req, res) => {
+    try {
+      const { utterances, storySummaryMm, characters } = req.body as {
+        utterances?: TranscriptUtterance[];
+        storySummaryMm?: string;
+        characters?: Array<{ id: string; name: string; role: string; description: string }>;
+      };
+      if (!Array.isArray(utterances) || utterances.length === 0) {
+        return res.status(400).json({
+          error: 'ဘာသာပြန်ရန် AssemblyAI Dialogue Transcript မရှိသေးပါ။',
+          code: 'NO_DIALOGUE_TRANSCRIPT',
+        });
+      }
+
+      const result = await translateDialogueUtterances({
+        utterances,
+        storySummaryMm,
+        characters: Array.isArray(characters) ? characters : [],
+      });
+
+      res.json(result);
+    } catch (err) {
+      const customErr = err as Error & { statusCode?: number; code?: string };
+      const msg = err instanceof Error ? err.message : 'Dialogue translation failed.';
+      const status =
+        customErr.statusCode ||
+        (msg.includes('Dialogue မတွေ့ရှိပါ') ? 400 : 500);
+      res.status(status).json({
+        error: msg,
+        code: customErr.code || (status === 400 ? 'NO_SPOKEN_DIALOGUE' : 'DIALOGUE_TRANSLATION_ERROR'),
+      });
+    }
+  });
+
   // Voiceover TTS generation endpoint
   app.post('/api/voiceover/generate', async (req, res) => {
     try {
-      const { text, engine, model, voiceName, style, speed, naraEndpointUrl } = req.body;
+      const {
+        text,
+        engine,
+        model,
+        voiceName,
+        style,
+        speed,
+        targetDurationSec,
+        autoFitTiming,
+        naraEndpointUrl,
+      } = req.body;
       if (!text || String(text).trim().length === 0) {
-        return res.status(400).json({ error: 'Narration text cannot be empty.' });
+        return res.status(400).json({ error: 'Narration text cannot be empty.', code: 'EMPTY_TEXT' });
       }
 
       const result = await synthesizeVoiceover({
@@ -347,6 +394,11 @@ async function startServer() {
         voiceName: voiceName || 'ko-banyar',
         style: style || 'natural',
         speed: Number(speed) || 1.0,
+        targetDurationSec:
+          targetDurationSec !== undefined && targetDurationSec !== null
+            ? Number(targetDurationSec)
+            : undefined,
+        autoFitTiming: Boolean(autoFitTiming),
         naraEndpointUrl,
         audioDir: AUDIO_DIR,
       });
@@ -361,7 +413,10 @@ async function startServer() {
         return res.status(customErr.statusCode).json({ error: customErr.message, code: customErr.code });
       }
       const formatted = formatGeminiError(err);
-      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
+      res.status(formatted.status).json({
+        error: `TTS Generation Error: ${formatted.message}`,
+        code: formatted.code || 'TTS_ERROR',
+      });
     }
   });
 
