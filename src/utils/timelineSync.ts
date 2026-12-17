@@ -35,45 +35,55 @@ export function recalculateTimeline(segments: RecapSegment[]): RecapSegment[] {
   });
 }
 
+function segmentMyanmarUnits(text: string): string[] {
+  if (typeof Intl !== 'undefined' && 'Segmenter' in Intl) {
+    try {
+      const wordSeg = new Intl.Segmenter('my', { granularity: 'word' });
+      const units = Array.from(wordSeg.segment(text), (s) => s.segment).filter(Boolean);
+      if (units.length > 0) return units;
+    } catch {
+      // Fallback to grapheme segmenter
+    }
+    try {
+      const graphSeg = new Intl.Segmenter('my', { granularity: 'grapheme' });
+      return Array.from(graphSeg.segment(text), (s) => s.segment).filter(Boolean);
+    } catch {
+      // Fallback below
+    }
+  }
+  return Array.from(text);
+}
+
 function splitMyanmarPhrases(text: string): string[] {
   const cleaned = text.trim();
   if (!cleaned) return [];
   // Split cleanly on Myanmar sentence/clause delimiters while preserving delimiters
   const rawParts = cleaned
-    .split(/(?<=[။၊\n])/)
+    .split(/(?<=[။၊!?\n])/)
     .map((p) => p.trim())
     .filter(Boolean);
 
+  const MAX_LINE_CHARS = 32; // Ideal width for 9:16 (720x1280) vertical readability
   const chunks: string[] = [];
+
   for (const part of rawParts) {
-    if (part.length <= 58) {
+    const units = segmentMyanmarUnits(part);
+    if (part.length <= MAX_LINE_CHARS) {
       chunks.push(part);
-    } else {
-      // Break long phrase by spaces or roughly equal Unicode grapheme slices
-      const words = part.split(/\s+/).filter(Boolean);
-      if (words.length > 1) {
-        let current = '';
-        for (const w of words) {
-          if ((current + ' ' + w).trim().length > 52 && current) {
-            chunks.push(current.trim());
-            current = w;
-          } else {
-            current = (current + ' ' + w).trim();
-          }
-        }
-        if (current) chunks.push(current.trim());
+      continue;
+    }
+
+    let current = '';
+    for (const unit of units) {
+      if ((current + unit).length > MAX_LINE_CHARS && current.trim().length > 0) {
+        chunks.push(current.trim());
+        current = unit.trimStart();
       } else {
-        const segmenter =
-          typeof Intl !== 'undefined' && 'Segmenter' in Intl
-            ? new Intl.Segmenter('my', { granularity: 'grapheme' })
-            : null;
-        const graphemes = segmenter
-          ? Array.from(segmenter.segment(part), (s) => s.segment)
-          : Array.from(part);
-        const mid = Math.ceil(graphemes.length / 2);
-        chunks.push(graphemes.slice(0, mid).join(''));
-        chunks.push(graphemes.slice(mid).join(''));
+        current += unit;
       }
+    }
+    if (current.trim()) {
+      chunks.push(current.trim());
     }
   }
   return chunks.filter(Boolean);
@@ -103,13 +113,16 @@ export function generateSubtitlesFromSegments(segments: RecapSegment[]): Subtitl
 
     phrases.forEach((phrase, idx) => {
       const share = phrase.length / totalChars;
-      const dur =
-        idx === phrases.length - 1
-          ? Math.max(0.35, seg.timelineStart! + activeSpeechDuration - tCursor)
-          : Math.max(0.4, activeSpeechDuration * share);
+      const isLast = idx === phrases.length - 1;
+      const segEndCap = seg.timelineStart! + activeSpeechDuration;
+      const dur = isLast
+        ? Math.max(0.3, segEndCap - tCursor)
+        : Math.max(0.35, activeSpeechDuration * share);
 
       const startTime = Number(tCursor.toFixed(3));
-      const endTime = Number(Math.min(seg.timelineStart! + activeSpeechDuration, tCursor + dur).toFixed(3));
+      const endTime = Number(
+        Math.min(segEndCap, Math.max(startTime + 0.3, tCursor + dur)).toFixed(3)
+      );
       tCursor = endTime;
 
       cues.push({
@@ -117,13 +130,91 @@ export function generateSubtitlesFromSegments(segments: RecapSegment[]): Subtitl
         segmentId: seg.id,
         index: cueIndex++,
         startTime,
-        endTime: Math.max(startTime + 0.3, endTime),
+        endTime,
         textMm: phrase,
       });
     });
   }
 
   return cues;
+}
+
+export interface SubtitleTimingValidation {
+  valid: boolean;
+  overlapCount: number;
+  invalidRangeCount: number;
+  emptyTextCount: number;
+  warnings: string[];
+}
+
+export function validateSubtitleCues(
+  cues: SubtitleCue[],
+  totalTimelineDurationSec?: number
+): SubtitleTimingValidation {
+  const sorted = [...cues].sort((a, b) => a.startTime - b.startTime);
+  let overlapCount = 0;
+  let invalidRangeCount = 0;
+  let emptyTextCount = 0;
+  const warnings: string[] = [];
+
+  for (let i = 0; i < sorted.length; i++) {
+    const c = sorted[i];
+    if (!c.textMm || !c.textMm.trim()) {
+      emptyTextCount++;
+    }
+    if (c.endTime <= c.startTime || c.startTime < 0) {
+      invalidRangeCount++;
+    }
+    if (i > 0 && c.startTime < sorted[i - 1].endTime - 0.02) {
+      overlapCount++;
+    }
+    if (
+      totalTimelineDurationSec &&
+      totalTimelineDurationSec > 0 &&
+      c.endTime > totalTimelineDurationSec + 0.5
+    ) {
+      warnings.push(
+        `စာတန်း #${c.index} ၏ End Time (${c.endTime.toFixed(2)}s) သည် Voiceover စုစုပေါင်းအချိန် (${totalTimelineDurationSec.toFixed(2)}s) ထက် ကျော်လွန်နေပါသည်။`
+      );
+    }
+  }
+
+  if (overlapCount > 0) {
+    warnings.unshift(`စာတန်း ${overlapCount} ခု အချိန်ချင်း ထပ်နေပါသည် (Overlap ရှင်းလင်းရန် နှိပ်ပါ)။`);
+  }
+  if (invalidRangeCount > 0) {
+    warnings.unshift(`စာတန်း ${invalidRangeCount} ခု၏ Start/End Time မှားယွင်းနေပါသည်။`);
+  }
+  if (emptyTextCount > 0) {
+    warnings.push(`စာသားမပါသော Subtitle Cue ${emptyTextCount} ခု ရှိနေပါသည်။`);
+  }
+
+  return {
+    valid: overlapCount === 0 && invalidRangeCount === 0 && warnings.length === 0,
+    overlapCount,
+    invalidRangeCount,
+    emptyTextCount,
+    warnings,
+  };
+}
+
+export function fixSubtitleCueOverlaps(cues: SubtitleCue[]): SubtitleCue[] {
+  const sorted = [...cues]
+    .sort((a, b) => a.startTime - b.startTime || a.index - b.index)
+    .map((c) => ({ ...c }));
+
+  for (let i = 0; i < sorted.length; i++) {
+    const cur = sorted[i];
+    cur.startTime = Number(Math.max(0, cur.startTime).toFixed(3));
+    if (i > 0 && cur.startTime < sorted[i - 1].endTime) {
+      cur.startTime = sorted[i - 1].endTime;
+    }
+    if (cur.endTime <= cur.startTime + 0.25) {
+      cur.endTime = Number((cur.startTime + 0.35).toFixed(3));
+    }
+    cur.index = i + 1;
+  }
+  return sorted;
 }
 
 export function formatTime(seconds: number, showTenths = false): string {

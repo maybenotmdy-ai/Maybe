@@ -187,6 +187,7 @@ export interface RecapProject {
   subtitles: SubtitleCue[];
   subtitleStyle: SubtitleStyle;
   renderSettings: RenderSettings;
+  pendingRenderJobId?: string;
   renderOutput?: RenderOutput;
 }
 

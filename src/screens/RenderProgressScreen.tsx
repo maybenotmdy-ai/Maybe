@@ -1,8 +1,21 @@
-import React, { useEffect, useState } from 'react';
-import { AlertCircle, ArrowRight, CheckCircle2, Film, Loader2, Play } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  Film,
+  Loader2,
+  Play,
+  Sparkles,
+} from 'lucide-react';
 import type { RecapProject, RenderSettings } from '../types.ts';
 import { loadMediaBlob } from '../utils/storage.ts';
-import { recalculateTimeline } from '../utils/timelineSync.ts';
+import {
+  generateSubtitlesFromSegments,
+  recalculateTimeline,
+  validateSubtitleCues,
+} from '../utils/timelineSync.ts';
 
 interface RenderProgressScreenProps {
   project: RecapProject;
@@ -12,8 +25,8 @@ interface RenderProgressScreenProps {
 }
 
 const ASPECT_RATIOS: Array<{ id: RenderSettings['aspectRatio']; label: string; desc: string }> = [
+  { id: '9:16', label: '9:16', desc: 'Vertical · Recommended (720×1280)' },
   { id: '16:9', label: '16:9', desc: 'YouTube Landscape' },
-  { id: '9:16', label: '9:16', desc: 'TikTok / Reels' },
   { id: '1:1', label: '1:1', desc: 'Square Feed' },
   { id: '4:5', label: '4:5', desc: 'Social Portrait' },
 ];
@@ -36,7 +49,30 @@ export const RenderProgressScreen: React.FC<RenderProgressScreenProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [jobId, setJobId] = useState<string | null>(null);
 
+  const projectRef = useRef(project);
+  projectRef.current = project;
+
   const rs = project.renderSettings;
+
+  const syncedSegments = useMemo(() => recalculateTimeline(project.segments), [project.segments]);
+  const keptSegments = useMemo(() => syncedSegments.filter((s) => s.keep), [syncedSegments]);
+  const totalTimelineDuration = useMemo(
+    () =>
+      keptSegments.length > 0
+        ? keptSegments[keptSegments.length - 1].timelineEnd || 0
+        : 0,
+    [keptSegments]
+  );
+
+  const missingVoiceCount = useMemo(
+    () => keptSegments.filter((s) => !s.audioId).length,
+    [keptSegments]
+  );
+
+  const subtitleValidation = useMemo(
+    () => validateSubtitleCues(project.subtitles, totalTimelineDuration),
+    [project.subtitles, totalTimelineDuration]
+  );
 
   function updateRenderSettings(patch: Partial<RenderSettings>) {
     onUpdateProject({
@@ -45,6 +81,85 @@ export const RenderProgressScreen: React.FC<RenderProgressScreenProps> = ({
       updatedAt: Date.now(),
     });
   }
+
+  function handleAutoSyncSubtitles() {
+    const regenerated = generateSubtitlesFromSegments(project.segments);
+    onUpdateProject({
+      ...project,
+      subtitles: regenerated,
+      updatedAt: Date.now(),
+    });
+  }
+
+  // Recover in-flight or completed render job if the app was reloaded or backgrounded
+  useEffect(() => {
+    const savedJobId = project.pendingRenderJobId;
+    if (!savedJobId || jobId) return;
+
+    let cancelled = false;
+    setJobId(savedJobId);
+
+    (async () => {
+      try {
+        const res = await fetch(`/api/render/status/${encodeURIComponent(savedJobId)}`);
+        if (!res.ok) {
+          if (!cancelled) {
+            onUpdateProject({
+              ...projectRef.current,
+              pendingRenderJobId: undefined,
+              updatedAt: Date.now(),
+            });
+          }
+          return;
+        }
+        const job = await res.json();
+        if (cancelled) return;
+
+        setProgress(job.progress || 0);
+        setStage(job.stage || 'Rendering status recovered...');
+
+        if (job.status === 'queued' || job.status === 'processing') {
+          setRendering(true);
+        } else if (job.status === 'completed') {
+          setRendering(false);
+          setProgress(100);
+          onUpdateProject(
+            {
+              ...projectRef.current,
+              status: 'rendered',
+              pendingRenderJobId: undefined,
+              renderOutput: {
+                jobId: job.jobId,
+                renderId: job.renderId,
+                downloadUrl: job.downloadUrl,
+                fileSizeBytes: job.fileSizeBytes || 0,
+                durationSec: job.durationSec || 0,
+                renderedAt: Date.now(),
+                width: job.width || 720,
+                height: job.height || 1280,
+              },
+              updatedAt: Date.now(),
+            },
+            'render'
+          );
+        } else if (job.status === 'failed') {
+          setRendering(false);
+          setError(job.error || 'Video rendering failed.');
+          onUpdateProject({
+            ...projectRef.current,
+            pendingRenderJobId: undefined,
+            updatedAt: Date.now(),
+          });
+        }
+      } catch {
+        // Ignore transient recovery fetch failure
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [project.pendingRenderJobId, jobId]);
 
   useEffect(() => {
     if (!jobId || !rendering) return;
@@ -61,8 +176,9 @@ export const RenderProgressScreen: React.FC<RenderProgressScreenProps> = ({
           setRendering(false);
           onUpdateProject(
             {
-              ...project,
+              ...projectRef.current,
               status: 'rendered',
+              pendingRenderJobId: undefined,
               renderOutput: {
                 jobId: job.jobId,
                 renderId: job.renderId,
@@ -70,8 +186,8 @@ export const RenderProgressScreen: React.FC<RenderProgressScreenProps> = ({
                 fileSizeBytes: job.fileSizeBytes || 0,
                 durationSec: job.durationSec || 0,
                 renderedAt: Date.now(),
-                width: job.width || 1280,
-                height: job.height || 720,
+                width: job.width || 720,
+                height: job.height || 1280,
               },
               updatedAt: Date.now(),
             },
@@ -81,6 +197,11 @@ export const RenderProgressScreen: React.FC<RenderProgressScreenProps> = ({
           clearInterval(timer);
           setRendering(false);
           setError(job.error || 'Video rendering failed.');
+          onUpdateProject({
+            ...projectRef.current,
+            pendingRenderJobId: undefined,
+            updatedAt: Date.now(),
+          });
         }
       } catch {
         // Ignore transient poll errors
@@ -139,6 +260,7 @@ export const RenderProgressScreen: React.FC<RenderProgressScreenProps> = ({
   }
 
   async function handleStartRender() {
+    if (rendering) return;
     setError(null);
     setRendering(true);
     setProgress(4);
@@ -146,7 +268,6 @@ export const RenderProgressScreen: React.FC<RenderProgressScreenProps> = ({
 
     try {
       const serverVideoId = await ensureAssetsSyncedOnServer();
-      const syncedSegments = recalculateTimeline(project.segments);
 
       setStage('Starting FFmpeg MP4 render job...');
       const res = await fetch('/api/render/start', {
@@ -168,6 +289,11 @@ export const RenderProgressScreen: React.FC<RenderProgressScreenProps> = ({
       setJobId(data.jobId);
       setProgress(data.progress || 8);
       setStage(data.stage || 'Rendering MP4...');
+      onUpdateProject({
+        ...projectRef.current,
+        pendingRenderJobId: data.jobId,
+        updatedAt: Date.now(),
+      });
     } catch (err) {
       setRendering(false);
       setError(err instanceof Error ? err.message : 'Render initialization failed.');
@@ -191,7 +317,8 @@ export const RenderProgressScreen: React.FC<RenderProgressScreenProps> = ({
     );
   }
 
-  const keptCount = project.segments.filter((s) => s.keep).length;
+  const keptCount = keptSegments.length;
+  const hasSyncWarnings = !subtitleValidation.valid || missingVoiceCount > 0;
 
   return (
     <div className="space-y-6">
@@ -217,6 +344,37 @@ export const RenderProgressScreen: React.FC<RenderProgressScreenProps> = ({
         )}
       </div>
 
+      {/* Pre-Render Sync & Audio Validation */}
+      {hasSyncWarnings && (
+        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs text-amber-900 myanmar-text">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              {missingVoiceCount > 0 && (
+                <p>
+                  Scene {missingVoiceCount} ခုတွင် AI Voiceover Audio မရှိသေးပါ (Voiceover Studio တွင် Generate လုပ်ပါ)။
+                </p>
+              )}
+              {subtitleValidation.warnings.map((w, idx) => (
+                <p key={idx}>{w}</p>
+              ))}
+            </div>
+          </div>
+
+          {!subtitleValidation.valid && (
+            <button
+              type="button"
+              disabled={rendering}
+              onClick={handleAutoSyncSubtitles}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-semibold shrink-0 cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Auto-Sync Subtitles</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Render Configuration */}
       <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-6">
         <div className="space-y-2.5">
@@ -228,7 +386,7 @@ export const RenderProgressScreen: React.FC<RenderProgressScreenProps> = ({
                 type="button"
                 disabled={rendering}
                 onClick={() => updateRenderSettings({ aspectRatio: ar.id })}
-                className={`p-3.5 min-h-[44px] rounded-xl border text-left transition-colors cursor-pointer ${
+                className={`p-3.5 min-h-[44px] rounded-xl border text-left transition-colors cursor-pointer disabled:opacity-60 ${
                   rs.aspectRatio === ar.id
                     ? 'bg-blue-50 border-blue-500 text-blue-950'
                     : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-white'
@@ -251,7 +409,7 @@ export const RenderProgressScreen: React.FC<RenderProgressScreenProps> = ({
                   type="button"
                   disabled={rendering}
                   onClick={() => updateRenderSettings({ resolution: resOpt.id })}
-                  className={`px-3 py-2.5 min-h-[44px] rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
+                  className={`px-3 py-2.5 min-h-[44px] rounded-xl border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
                     rs.resolution === resOpt.id
                       ? 'bg-blue-600 border-blue-600 text-white'
                       : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-white'
@@ -266,7 +424,7 @@ export const RenderProgressScreen: React.FC<RenderProgressScreenProps> = ({
           <div className="space-y-2">
             <p className="text-xs font-semibold text-slate-600">Audio & Subtitle Pipeline</p>
             <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-xs text-slate-700 space-y-1 myanmar-text">
-              <p>· မူရင်း Video အသံ: Muted (0%)</p>
+              <p>· မူရင်း Video အသံ: Muted (0% — AI Voiceover Only)</p>
               <p>· AI Voiceover Mix: {keptCount} scenes · {project.voiceSettings.volume}% volume</p>
               <p>· Subtitle Burn-in: {project.subtitles.length} cues · Noto Sans Myanmar</p>
             </div>
@@ -286,9 +444,13 @@ export const RenderProgressScreen: React.FC<RenderProgressScreenProps> = ({
         </div>
       </div>
 
-      {/* Real FFmpeg Progress Card */}
+      {/* Real FFmpeg Progress / Success Card */}
       {(rendering || (progress === 100 && project.renderOutput)) && (
-        <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
+        <div
+          className={`bg-white border rounded-2xl p-5 sm:p-6 space-y-4 ${
+            !rendering && project.renderOutput ? 'border-emerald-200' : 'border-slate-200'
+          }`}
+        >
           <div className="flex items-center justify-between gap-4">
             <div className="flex items-center gap-2.5">
               {rendering ? (
@@ -297,10 +459,12 @@ export const RenderProgressScreen: React.FC<RenderProgressScreenProps> = ({
                 <CheckCircle2 className="w-5 h-5 text-emerald-600" />
               )}
               <div>
-                <p className="text-sm font-semibold text-slate-900">
-                  {rendering ? 'Rendering MP4 Video' : 'MP4 Render Complete'}
+                <p className="text-sm font-semibold text-slate-900 myanmar-text">
+                  {rendering
+                    ? 'Rendering MP4 Video'
+                    : `MP4 Render အောင်မြင်စွာ ပြီးဆုံးပါပြီ — ${project.renderOutput?.width}×${project.renderOutput?.height} MP4 အသင့်ဖြစ်ပါပြီ`}
                 </p>
-                <p className="text-xs text-slate-500">{stage}</p>
+                <p className="text-xs text-slate-500 myanmar-text">{stage}</p>
               </div>
             </div>
             <span className="font-mono text-base font-bold text-blue-700 tabular-nums">
@@ -321,7 +485,7 @@ export const RenderProgressScreen: React.FC<RenderProgressScreenProps> = ({
             <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
               <span className="text-xs text-slate-600 font-mono tabular-nums">
                 {project.renderOutput.width}×{project.renderOutput.height} ·{' '}
-                {project.renderOutput.durationSec}s · MP4 Ready
+                {project.renderOutput.durationSec}s · H.264 MP4 + AAC Ready
               </span>
               <button
                 type="button"
@@ -341,7 +505,7 @@ export const RenderProgressScreen: React.FC<RenderProgressScreenProps> = ({
           <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
           <div className="space-y-1 text-sm text-red-800">
             <p className="font-semibold">Render Error</p>
-            <p className="myanmar-text text-xs">{error}</p>
+            <p className="myanmar-text text-xs whitespace-pre-line">{error}</p>
           </div>
         </div>
       )}

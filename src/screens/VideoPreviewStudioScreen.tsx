@@ -153,12 +153,24 @@ export const VideoPreviewStudioScreen: React.FC<VideoPreviewStudioScreenProps> =
     (c) => timelineTime >= c.startTime && timelineTime <= c.endTime
   );
   const subStyle = project.subtitleStyle;
-  const subPosClass =
+  const hasBgBox = subStyle.bgOpacity > 5;
+  const outlineW = Math.min(4, Math.max(1, subStyle.outlineWidth || 2));
+  const outlineShadow = hasBgBox
+    ? 'none'
+    : [
+        `-${outlineW}px -${outlineW}px 0 rgba(0,0,0,0.95)`,
+        `${outlineW}px -${outlineW}px 0 rgba(0,0,0,0.95)`,
+        `-${outlineW}px ${outlineW}px 0 rgba(0,0,0,0.95)`,
+        `${outlineW}px ${outlineW}px 0 rgba(0,0,0,0.95)`,
+        `0 ${outlineW + 1}px ${outlineW * 2}px rgba(0,0,0,0.9)`,
+      ].join(', ');
+  const safeOffsetPx = Math.max(20, Math.round(subStyle.marginPx * 0.36));
+  const subPosStyle: React.CSSProperties =
     subStyle.position === 'top'
-      ? 'top-5'
+      ? { top: `${safeOffsetPx}px` }
       : subStyle.position === 'middle'
-      ? 'top-1/2 -translate-y-1/2'
-      : 'bottom-6';
+        ? { top: '50%', transform: 'translateY(-50%)' }
+        : { bottom: `${safeOffsetPx}px` };
 
   if (keptSegments.length === 0) {
     return (
@@ -183,7 +195,7 @@ export const VideoPreviewStudioScreen: React.FC<VideoPreviewStudioScreenProps> =
         <div>
           <h1 className="text-xl sm:text-2xl font-bold text-slate-900">Video Preview Studio</h1>
           <p className="text-sm text-slate-600 myanmar-text mt-1">
-            Render မလုပ်မီ Video Scene များ၊ AI Voiceover နှင့် မြန်မာ Subtitle အချိန်ကိုက်ညီမှုကို အစမ်းကြည့်ရှုစစ်ဆေးပါ။
+            Render မလုပ်မီ 9:16 Vertical Video၊ AI Voiceover နှင့် မြန်မာ Subtitle အချိန်ကိုက်ညီမှုကို အစမ်းကြည့်ရှုစစ်ဆေးပါ။
           </p>
         </div>
 
@@ -200,43 +212,47 @@ export const VideoPreviewStudioScreen: React.FC<VideoPreviewStudioScreenProps> =
         </button>
       </div>
 
-      {/* Synchronized Multi-Track Preview Player */}
+      {/* Sticky 9:16 Synchronized Multi-Track Preview Player */}
       <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-        <div
-          ref={containerRef}
-          className="relative bg-slate-950 aspect-video flex items-center justify-center"
-        >
-          {videoUrl ? (
-            <video
-              ref={videoRef}
-              src={videoUrl}
-              muted
-              playsInline
-              className="w-full h-full object-contain"
-            />
-          ) : (
-            <p className="text-xs text-slate-400">Source video loading...</p>
-          )}
+        <div className="sticky top-14 lg:top-20 z-20 bg-slate-100/95 backdrop-blur-sm py-3 px-4 flex justify-center border-b border-slate-200">
+          <div
+            ref={containerRef}
+            className="relative w-full max-w-[235px] sm:max-w-[270px] aspect-[9/16] bg-slate-900 rounded-xl overflow-hidden flex items-center justify-center shadow-sm"
+          >
+            {videoUrl ? (
+              <video
+                ref={videoRef}
+                src={videoUrl}
+                muted
+                playsInline
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              <p className="text-xs text-slate-400">Source video loading...</p>
+            )}
 
-          {activeSubtitle && (
-            <div className={`pointer-events-none absolute left-4 right-4 flex justify-center ${subPosClass}`}>
+            {activeSubtitle && activeSubtitle.textMm.trim().length > 0 && (
               <div
-                className="myanmar-text text-center px-3.5 py-1.5 rounded-lg max-w-[88%]"
-                style={{
-                  fontSize: `${Math.max(14, Math.round(subStyle.fontSize * 0.82))}px`,
-                  fontWeight: subStyle.fontWeight === 'bold' ? 700 : 400,
-                  color: subStyle.textColor,
-                  backgroundColor: `rgba(15, 23, 42, ${subStyle.bgOpacity / 100})`,
-                  textShadow:
-                    subStyle.outlineWidth > 0
-                      ? `0 1px ${subStyle.outlineWidth * 2}px rgba(0,0,0,0.95)`
-                      : 'none',
-                }}
+                className="pointer-events-none absolute left-3 right-3 flex justify-center"
+                style={subPosStyle}
               >
-                {activeSubtitle.textMm}
+                <div
+                  className="myanmar-text text-center px-2 py-1 rounded-md max-w-[94%] leading-snug"
+                  style={{
+                    fontSize: `${Math.max(12, Math.round(subStyle.fontSize * 0.58))}px`,
+                    fontWeight: subStyle.fontWeight === 'bold' ? 700 : 400,
+                    color: subStyle.textColor,
+                    backgroundColor: hasBgBox
+                      ? `rgba(15, 23, 42, ${subStyle.bgOpacity / 100})`
+                      : 'transparent',
+                    textShadow: outlineShadow,
+                  }}
+                >
+                  {activeSubtitle.textMm}
+                </div>
               </div>
-            </div>
-          )}
+            )}
+          </div>
         </div>
 
         {/* Transport & Timeline */}

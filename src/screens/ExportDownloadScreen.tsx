@@ -95,24 +95,36 @@ export const ExportDownloadScreen: React.FC<ExportDownloadScreenProps> = ({
 
       {/* Final MP4 Preview Player */}
       <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-        <div className="bg-slate-950 aspect-video flex items-center justify-center">
-          <video
-            ref={videoRef}
-            src={output.downloadUrl}
-            playsInline
-            onPlay={() => {
-              setPlaying(true);
-              setHasPreviewed(true);
-            }}
-            onPause={() => setPlaying(false)}
-            onLoadedMetadata={(e) => {
-              const d = e.currentTarget.duration;
-              if (Number.isFinite(d) && d > 0) setDuration(d);
-            }}
-            onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-            onEnded={() => setPlaying(false)}
-            className="w-full h-full object-contain"
-          />
+        <div className="bg-slate-100 py-4 px-3 flex items-center justify-center">
+          <div
+            className={`relative bg-slate-950 rounded-xl overflow-hidden shadow-md ${
+              output.height > output.width
+                ? Math.abs(output.width / output.height - 9 / 16) < 0.08
+                  ? 'w-full max-w-[270px] sm:max-w-[310px] aspect-[9/16]'
+                  : 'w-full max-w-[320px] sm:max-w-[360px] aspect-[4/5]'
+                : output.width === output.height
+                ? 'w-full max-w-[360px] sm:max-w-[400px] aspect-square'
+                : 'w-full aspect-video'
+            }`}
+          >
+            <video
+              ref={videoRef}
+              src={output.downloadUrl}
+              playsInline
+              onPlay={() => {
+                setPlaying(true);
+                setHasPreviewed(true);
+              }}
+              onPause={() => setPlaying(false)}
+              onLoadedMetadata={(e) => {
+                const d = e.currentTarget.duration;
+                if (Number.isFinite(d) && d > 0) setDuration(d);
+              }}
+              onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+              onEnded={() => setPlaying(false)}
+              className="w-full h-full object-cover"
+            />
+          </div>
         </div>
 
         <div className="p-4 sm:p-6 space-y-5">

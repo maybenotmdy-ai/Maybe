@@ -18,7 +18,7 @@ import {
   runProviderTest,
   transcribeWithAssemblyAi,
 } from './server/providersService.ts';
-import { getRenderJob, startRenderJob } from './server/renderService.ts';
+import { getRenderJob, initRenderJobsStore, RenderError, startRenderJob } from './server/renderService.ts';
 import { inspectNaraGradioSchema, isHfTokenConfigured, NaraApiError } from './server/naraService.ts';
 import { translateDialogueUtterances } from './server/dialogueTranslationService.ts';
 import type { TranscriptUtterance } from './src/types.ts';
@@ -43,6 +43,7 @@ const WORK_DIR = path.join(DATA_ROOT, 'tmp');
 for (const dir of [DATA_ROOT, VIDEOS_DIR, AUDIO_DIR, RENDERS_DIR, WORK_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
 }
+initRenderJobsStore(RENDERS_DIR);
 
 const uploadStorage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, VIDEOS_DIR),
@@ -519,21 +520,32 @@ async function startServer() {
       } = req.body;
 
       if (!serverVideoId) {
-        return res.status(400).json({ error: 'Missing source video ID.' });
+        return res.status(400).json({
+          error: 'Video ဖိုင် ID မတွေ့ပါ။ ဖြေရှင်းနည်း: Video Import စာမျက်နှာမှ Video ကို ပြန်ထည့်ပါ။',
+          code: 'VIDEO_UNREADABLE',
+        });
       }
       const videoPath = resolveVideoPath(serverVideoId);
       if (!videoPath) {
         return res.status(404).json({
-          error: 'Source video is missing from server workspace. Please re-import or re-sync your local video.',
+          error:
+            'မူရင်း Video ဖိုင်ကို Server ပေါ်တွင် မတွေ့ရှိပါ။ ဖြေရှင်းနည်း: Video Import မှ Video ကို ပြန်လည်ထည့်သွင်းပါ။',
+          code: 'VIDEO_UNREADABLE',
         });
       }
+
+      const safeRenderSettings = {
+        aspectRatio: renderSettings?.aspectRatio || '9:16',
+        resolution: renderSettings?.resolution || '720p',
+        muteOriginalAudio: true,
+      };
 
       const job = startRenderJob({
         videoPath,
         segments: Array.isArray(segments) ? segments : [],
         subtitles: Array.isArray(subtitles) ? subtitles : [],
         subtitleStyle,
-        renderSettings,
+        renderSettings: safeRenderSettings,
         voiceVolume: Number(voiceVolume ?? 100),
         audioDir: AUDIO_DIR,
         rendersDir: RENDERS_DIR,
@@ -542,7 +554,13 @@ async function startServer() {
 
       res.json(job);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to start render.' });
+      if (err instanceof RenderError) {
+        return res.status(err.statusCode).json({ error: err.message, code: err.code });
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to start render.',
+        code: 'RENDER_FAILED',
+      });
     }
   });
 
